@@ -237,6 +237,18 @@ public final class AdbLink extends AbsAdbConnectionManager {
             try {
                 boolean ok = pair(h, ep.port, code);
                 if (ok) {
+                    /*
+                     * 配对成功就把 host 记下来，并打一个 paired 标记。
+                     *
+                     * 以前只有 connectTls 成功才写 adb_last_host，于是出现
+                     * 「这次配对成功了，但连接那一步没走通 → 下次还是判定没配对过
+                     * → 又让人输配对码」。配对成功本身已经说明手机认了我们的
+                     * 公钥（adb_keys 里有 TimerRoot），这已经足够作为「配对过」的依据。
+                     *
+                     * 注意端口记的是配对端口，不一定能用；真正能不能连由
+                     * hasCachedEndpoint 之后的 mDNS 发现来兜。
+                     */
+                    markPaired(appCtx, h);
                     return "配对成功（" + h + ":" + ep.port + "）\n自检 " + pre;
                 }
                 tried.append(h).append(": 被拒；");
@@ -385,6 +397,7 @@ public final class AdbLink extends AbsAdbConnectionManager {
     private static volatile int lastConnectPort;
     private static final String PREF_HOST = "adb_last_host";
     private static final String PREF_PORT = "adb_last_port";
+    private static final String PREF_PAIRED = "adb_paired";
 
     /** connectTls/autoConnect 成功后调用；同时写进 SharedPreferences，重启后仍能先试老端口。 */
     public static void rememberEndpoint(Context ctx, String host, int port) {
@@ -403,11 +416,37 @@ public final class AdbLink extends AbsAdbConnectionManager {
     /** 本机是否配对过（有缓存端点）。没配对过就别自动去 mDNS 发现，否则每次启动白等几秒。 */
     public static boolean hasCachedEndpoint(Context ctx) {
         try {
-            String host = ctx.getSharedPreferences("timer", Context.MODE_PRIVATE)
-                    .getString(PREF_HOST, "");
-            return host != null && !host.isEmpty();
+            android.content.SharedPreferences prefs =
+                    ctx.getSharedPreferences("timer", Context.MODE_PRIVATE);
+            String host = prefs.getString(PREF_HOST, "");
+            if (host != null && !host.isEmpty()) {
+                return true;
+            }
+            /*
+             * 没有 host 不代表没配对过：手机的 adb_keys 里可能已经有我们的公钥，
+             * 只是上次连接那一步没成功、host 没记下来。这时候应该允许走一次
+             * mDNS 发现——发现了就能直接握手（公钥已被信任），不用再输配对码。
+             */
+            return prefs.getBoolean(PREF_PAIRED, false);
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    /**
+     * 记一次「配对成功」。
+     *
+     * 只打标记，不写 PREF_HOST —— 配对端口不是连接端口，写成 host 会让
+     * fastConnect 先去试一个肯定连不上的端口。真正的连接端点仍由
+     * captureDiscoveredEndpoint() 在握手成功后补。
+     */
+    public static void markPaired(Context ctx, String host) {
+        try {
+            ctx.getSharedPreferences("timer", Context.MODE_PRIVATE).edit()
+                    .putBoolean(PREF_PAIRED, true)
+                    .apply();
+            Log.i("TimerRootAdb", "marked paired (host=" + host + ")");
+        } catch (Throwable ignored) {
         }
     }
 
@@ -475,6 +514,9 @@ public final class AdbLink extends AbsAdbConnectionManager {
                 Log.i(TAG, "fast connect cached=" + host + ":" + port + " ok=" + ok
                         + " elapsedMs=" + ms);
                 if (ok) {
+                    /* 缓存端口连上了：顺手把端点再确认一遍，防止端口漂移后记录变陈旧 */
+                    markPaired(appCtx, host);
+                    rememberEndpoint(appCtx, host, port);
                     return "已连接（缓存端口 " + host + ":" + port + "，" + ms + " ms）";
                 }
             } catch (Throwable t) {
