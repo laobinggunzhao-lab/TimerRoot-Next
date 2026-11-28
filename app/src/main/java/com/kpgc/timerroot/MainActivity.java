@@ -2252,18 +2252,45 @@ public class MainActivity extends Activity {
             return;
         }
         android.content.SharedPreferences prefs = getSharedPreferences("timer", MODE_PRIVATE);
-        if (prefs.getBoolean(PREF_NOTIF_ASKED, false) && !prefs.getBoolean(PREF_NOTIF_GRANTED, false)) {
-            addLog("[notif] 已请求过且未授予，本次不再自动弹（点配对按钮可再次请求）");
+        /*
+         * 「只问一次」要按版本算，不能按设备算。
+         *
+         * 原来只看 PREF_NOTIF_ASKED 这一个布尔：旧版问过、用户拒了，
+         * 这个标记就一直留着；装上新版第一次打开照样被判成「问过了」，
+         * 于是第一次启动根本不申请通知权限。
+         *
+         * 现在连「问过的版本号」一起记：版本号变了就重新给一次机会。
+         * 同一版本内仍然只自动弹一次，拒绝后不骚扰。
+         */
+        int lastAskedVer = prefs.getInt(PREF_NOTIF_ASKED_VER, -1);
+        int curVer = currentVersionCode();
+        boolean askedThisVersion = prefs.getBoolean(PREF_NOTIF_ASKED, false)
+                && lastAskedVer == curVer;
+        if (askedThisVersion && !prefs.getBoolean(PREF_NOTIF_GRANTED, false)) {
+            addLog("[notif] 本版本已请求过且未授予，本次不再自动弹（点配对按钮可再次请求）");
             return;
         }
         notifRequestInFlight = true;
-        prefs.edit().putBoolean(PREF_NOTIF_ASKED, true).apply();
+        prefs.edit()
+                .putBoolean(PREF_NOTIF_ASKED, true)
+                .putInt(PREF_NOTIF_ASKED_VER, curVer)
+                .apply();
         addLog("[notif] 请求 POST_NOTIFICATIONS（配对码在通知栏输入）");
         requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
                 REQ_NOTIF_LAUNCH);
     }
 
+    /** 当前 APK 的 versionCode；取不到返回 -1（那就当新版本，允许问一次）。 */
+    private int currentVersionCode() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
     private static final String PREF_NOTIF_ASKED = "notif_asked";
+    private static final String PREF_NOTIF_ASKED_VER = "notif_asked_ver";
     private static final String PREF_NOTIF_GRANTED = "notif_granted";
     private static final int REQ_NOTIF_LAUNCH = 0x0A12;
     /** 打开系统设置时的 requestCode；回来时靠它判断"刚从设置页回来"。 */
