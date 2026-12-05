@@ -8,13 +8,14 @@
 > only. If you followed "forked from …" into the upstream, an empty Releases page
 > is expected.
 
-Android front end for **CVE-2026-98260** (POSIX CPU timer use-after-free), the
+Android app and full exploit source for **CVE-2026-98260** (POSIX CPU timer use-after-free), the
 same class of bug as CVE-2026-64560. One tap gives you a root shell and then
 late-loads **KernelSU** (`u:r:ksu:s0`).
 
-The exploit itself is *not* included here. This repository is the app shell
-around it: UI, state detection and the Shizuku plumbing needed to run a
-shell-domain exploit from an ordinary app.
+Full source is in this repository: the exploit (`native/timer.c`, `native/build.sh`),
+the per-kernel conf profiles, the prebuilt `app/src/main/assets/timer`, the Java/Kotlin
+app, and the `tools/derive` helpers. One tap completes in **under 10 s** on the tested device.
+
 
 ## What this branch (`conf-driven`) changes
 
