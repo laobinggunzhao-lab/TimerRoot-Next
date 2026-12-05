@@ -10,11 +10,12 @@
 > 本文件是 [README.md](README.md) 的中文版，**重点说明本分支相对上游改了什么**。
 > 代码注释、提交信息用中文；文件名、API、日志保持英文。
 
-面向 **CVE-2026-98260**（POSIX CPU 定时器 use-after-free）的 Android 前端。
+面向 **CVE-2026-98260**（POSIX CPU 定时器 use-after-free）的 Android 应用与 exploit 源码。
 一次点击拿到 root shell，再 late-load **KernelSU**（`u:r:ksu:s0`）。
 
-本仓库**不含** exploit 本体，是它外面那层壳：UI、状态判定、以及从普通应用
-把 shell 域 exploit 跑起来所需要的 Shizuku / ADB 管线。
+本仓库包含完整源码：exploit 本体（`native/timer.c`、`native/build.sh`）、
+每内核 conf 配置、预编译的 `app/src/main/assets/timer`、Java/Kotlin 应用，
+以及 `tools/derive` 推导工具。实测设备上一次提权 **10 秒内**完成。
 
 ---
 
