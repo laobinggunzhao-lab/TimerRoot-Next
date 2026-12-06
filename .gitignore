@@ -1,0 +1,22 @@
+# build output
+build/
+.gradle/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# upstream fetches the exploit binary at build time; this fork commits the
+# Neo7 build so a fresh clone can produce an APK without an NDK.
+# To go back to upstream behaviour, restore the ignore line below.
+# app/src/main/assets/timer
+
+# ide
+.idea/
+*.iml
+.DS_Store
+
+# python
+__pycache__/
+*.pyc

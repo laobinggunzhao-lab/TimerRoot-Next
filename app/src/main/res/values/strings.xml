@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<resources>
+    <string name="app_name">TimerRoot Next</string>
+
+    <string name="title_home">TimerRoot Next</string>
+    <string name="title_log">日志</string>
+
+    <!-- 启动作者提示 -->
+    <string name="about_title">TimerRoot Next</string>
+    <string name="about_message">改作者：QQ 1029137619\n原作者：酷安 @Lefteris</string>
+    <string name="about_ok">知道了</string>
+
+    <!-- 状态总览 -->
+    <string name="status_disconnected">ADB 未连接</string>
+    <string name="status_connected">Shizuku 已连接</string>
+    <string name="status_ready">就绪</string>
+    <string name="status_rooted">Root 已获取</string>
+    <string name="status_failed">Root 失败</string>
+
+    <!-- 引导 -->
+    <string name="guide_title">步骤</string>
+    <string name="step_shizuku">Shizuku 连接</string>
+    <string name="step_prepare">Exploit 准备</string>
+    <string name="step_diagnose">诊断</string>
+    <string name="step_root">KernelSU 接管</string>
+    <string name="grant_shizuku">授权</string>
+
+    <!-- 主操作 -->
+    <string name="action_root">仅 SU Shell</string>
+    <string name="action_ksu">一键提权 Root</string>
+    <string name="action_stop">停止</string>
+    <string name="action_start_adb">启动</string>
+    <string name="adb_pair">配对</string>
+    <string name="adb_run">一键提权 Root</string>
+    <string name="adb_su">复验 SU</string>
+    <string name="adb_drop">断开</string>
+    <string name="adb_manual">手动端口</string>
+
+    <!-- 设备详情 -->
+    <string name="detail_title">设备</string>
+    <string name="detail_model">机型</string>
+    <string name="detail_kernel">内核</string>
+    <string name="detail_kernel_ver">版本</string>
+    <string name="detail_ksud">ksud</string>
+    <string name="detail_ksu">KernelSU</string>
+    <string name="detail_selinux">SELinux</string>
+    <string name="detail_seccomp">Seccomp</string>
+    <string name="detail_root">Root</string>
+    <string name="detail_manager">管理器</string>
+    <string name="detail_vivo">vivo</string>
+    <string name="detail_link">连接</string>
+
+    <!-- 工具 -->
+    <string name="tool_config">配置</string>
+    <string name="tool_diagnose">排障</string>
+    <string name="tool_log">日志</string>
+    <string name="tool_import">导入 conf</string>
+    <string name="tool_derive">boot.img 导入</string>
+    <string name="tool_derive_ota">OTA 导入</string>
+    <string name="tool_prepare">重新准备</string>
+    <string name="tool_diag">内核探测</string>
+    <string name="tool_selfcheck">上次日志</string>
+    <string name="tool_lastlog">上次日志</string>
+    <string name="tool_clean">清理临时文件</string>
+    <string name="tool_rootcmd">Root 命令</string>
+    <string name="tool_shizuku">打开 Shizuku</string>
+
+    <!-- Tab -->
+    <string name="tab_home">首页</string>
+    <string name="tab_log">日志</string>
+
+    <!-- 日志操作 -->
+    <string name="log_export">导出</string>
+    <string name="log_copy">复制</string>
+    <string name="log_clear">清空</string>
+    <string name="log_clear_title">清空日志</string>
+    <string name="log_clear_msg">不可恢复。</string>
+    <string name="log_clear_done">已清空</string>
+    <string name="log_back_bottom">↓ 底部</string>
+
+    <!-- 风险提示 -->
+    <string name="risk_hint">Root 仅本次开机有效。重启失效。失败后重启。</string>
+
+    <!-- SELinux 开关 -->
+    <string name="action_selinux">SELinux 宽容</string>
+    <string name="action_selinux_on">SELinux 宽容 · 点此还原</string>
+    <string name="action_selinux_hint">违例仅记录，不拦截。本次开机有效。</string>
+    <string name="action_selinux_needroot">需先获取 Root。</string>
+</resources>
