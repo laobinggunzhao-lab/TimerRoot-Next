@@ -1,407 +1,286 @@
-# TimerRoot
+# TimerRoot-Next
 
 **English** · [简体中文](README.zh-CN.md)
 
-**Download**: [latest release](https://github.com/173808933/TimerRoot/releases/latest) · [all releases](https://github.com/173808933/TimerRoot/releases)
+> The upstream repository `kpgc10kai/TimerRoot` has not published any releases. APK builds are available only in this fork.
+> If you followed the "forked from ..." link to the upstream repository and found an empty Releases page, this is expected.
 
-> The upstream `kpgc10kai/TimerRoot` publishes no releases — APKs live in this fork
-> only. If you followed "forked from …" into the upstream, an empty Releases page
-> is expected.
+> This README describes the English version of the project. **Its main purpose is to document the changes introduced by this fork compared to upstream.**
+> Code comments and commit messages are written in Chinese; filenames, APIs, and logs remain in English.
 
-Android app and full exploit source for **CVE-2026-98260** (POSIX CPU timer use-after-free), the
-same class of bug as CVE-2026-64560. One tap gives you a root shell and then
-late-loads **KernelSU** (`u:r:ksu:s0`).
+An Android application and exploit implementation targeting **CVE-2026-98260** (POSIX CPU timer use-after-free).
 
-Full source is in this repository: the exploit (`native/timer.c`, `native/build.sh`),
-the per-kernel conf profiles, the prebuilt `app/src/main/assets/timer`, the Java/Kotlin
-app, and the `tools/derive` helpers. One tap completes in **under 10 s** on the tested device.
+Obtain a root shell with a single tap, then late-load **KernelSU** (`u:r:ksu:s0`).
 
+This repository includes the complete source code: the exploit implementation (`native/timer.c`, `native/build.sh`), per-kernel configuration profiles, the prebuilt `app/src/main/assets/timer` binary, the Java/Kotlin application, and the `tools/derive` profile-generation tools.
 
-## What this branch (`conf-driven`) changes
+On tested devices, the entire privilege-escalation process completes in **under 10 seconds**.
 
-Cut from `main` (upstream mirror `b97535b`). Everything is additive — upstream
-code paths stay untouched for devices that don't use these features.
+---
 
-### 1. Exploit built from source, driven by a conf (`4562388`, `bce859b`)
+## Relationship with Upstream
 
-- `native/timer.c` (2.6k lines) and `native/build.sh`: a 6.1 port of the
-  POSIX-timer exploit, driven entirely by a text profile instead of hard-coded
-  offsets.
-- Ships six profiles under `app/src/main/assets/conf/`, one per kernel
-  release (two 6.1.157 builds, three 6.1.141 builds and one 6.6.118). The file name *is* the release;
-  the app picks the one that matches `uname -r` exactly and refuses to start
-  on a kernel it has no profile for.
-- `UserService.java` gains `rootdExec()` / `suCheck()` / `exportLog()` so one
-  race attempt can leave a resident `rootd` alive for the rest of the boot
-  instead of gambling again.
-- Chinese UI, plus a guard against starting the flow twice.
+| | |
+|---|---|
+| Upstream | [kpgc10kai/TimerRoot](https://github.com/kpgc10kai/TimerRoot) |
+| Fork point | `main` (upstream mirror `b97535b`) |
+| This repository | `173808933/TimerRoot`, branch **`conf-driven`** |
+| Exploit source | Conf-driven implementation based on [rikumi/TimerRoot](https://github.com/rikumi/TimerRoot), included in `native/timer.c` |
 
-### 2. Import a conf at runtime (`bed3d95`, `cda31a3`)
+**All changes are incremental.** Devices that do not use these new features (Linux 6.6 / 6.12 kernels) continue to follow the original upstream code path with unchanged behavior.
 
-A new device used to mean rebuilding the APK. Now a conf can be pushed to
-`/data/local/tmp/conf.d` or imported through the UI, validated against
-`uname -r` before use.
+Each change listed below corresponds to a verifiable commit.
 
-`IUserService.aidl` grew four methods, so `UserServiceArgs.version` had to go
-7 → 8. Shizuku caches the user-service process keyed on that number; an old
-process would deserialise the new AIDL incorrectly.
+---
 
-### 3. Derive a profile on the device (`7573859`)
+## 8 Key Changes Compared to Upstream
 
-- `ota/BootImageParser.kt` (646 lines): unpacks boot v2–v4, decompresses the
-  gzip / lz4 / lz4-legacy kernel and locates the arm64 `Image`.
-- `ota/KallsymsExtractor.kt` (747 lines): recovers the compressed kallsyms
-  (token table, markers, names, offsets, relative base) straight from the image.
-- `ota/Deriver.kt`: turns those symbols plus BTF into a complete conf.
+| # | Change | Commits |
+|---|---|---|
+| 1 | Build the exploit from source and drive it through configuration profiles instead of hardcoded offsets | `4562388` `bce859b` |
+| 2 | Load configuration profiles at runtime, eliminating the need to rebuild the APK when switching devices | `bed3d95` `cda31a3` |
+| 3 | Derive kernel profiles on-device from `boot.img` | `7573859` |
+| 4 | Allow manual selection of the KernelSU manager | `439036b` |
+| 5 | Verify KernelSU availability by actually executing `su` | `7eaad4e` |
+| 6 | Add automatic device detection and an opt-in cleanup mechanism for vivo devices | `eb6d074` |
+| 7 | Integrate an ADB client, allowing operation without Shizuku | `eb65168` `7a1abf1` |
+| 8 | Add PC-side profile derivation tools under `tools/derive/` | Current development |
 
-Validated by generating profiles from two real boot images and diffing all 20
-fields against the hand-written confs — identical.
+### 1. Configuration-Driven Exploit
 
-Since `0.84` the task_struct allocation site is looked up in `copy_process` ->
-`dup_task_struct` -> `kernel_clone` -> `_do_fork`, in that order. Whether the
-compiler inlines `dup_task_struct` into `copy_process` varies per build
-(6.1.157 / 6.6.118 inline it; 6.1.141-...-g43b5e9582321 and 6.1.145 do not), and
-scanning only `copy_process` used to abort with *no `kmem_cache_alloc_node` in
-`copy_process`* on the latter.
+`native/timer.c` (~2.6K lines) and `native/build.sh`:
 
-### 4. Manager picker (`0.59`)
+Replace the hardcoded Linux 6.12 offsets from upstream with a text-based configuration profile.
 
-Auto-detection was already content-based: any installed package that ships
-`lib/arm64/libksud.so` is accepted, so renamed forks (SukiSU, ReSukiSU,
-KSU-Next, Bakasu, SuperManager) work without a list. The known-name array only
-orders the candidates, so an unrelated app that happens to bundle `libksud.so`
-cannot win by being earlier in `pm` output.
+All kernel constants, including `timer_site`, `task_cred_off`, `copy_process_low21`, and `cred_uid_off`, are loaded through `--conf`.
 
-What was missing was an escape hatch. If two managers are installed, or the
-wrong package gets picked, there was no way to override it short of
-uninstalling. Now:
+There is no device-model-specific branching logic in the exploit code.
 
-- `ksuManagers()` lists every package that carries `libksud.so` (plus names
-  that look like a manager, whose lib may live inside the APK).
-- `setKsuManager(pkg)` writes `/data/local/tmp/ksud.pkg.override`; the prepare
-  path consults it first and falls back to auto if that package has no ksud.
-  `setKsuManager("auto")` deletes the file.
-- The details card grew a "管理器" (Manager) row showing `自动` (auto) ·
-  `<pkg>` or `手动` (manual) · `<pkg>`; tapping it opens the picker.
+**Adding support for a new device = adding a configuration file.**
 
-`IUserService.aidl` grew two methods, so `UserServiceArgs.version` goes
-8 → 9.
+No source-code modifications or binary rebuilds are required.
 
-### 5. KernelSU state is judged by running su (`0.63`)
+### 2. Runtime Configuration Import
 
-`suCheck()` used to open with `new File("/system/bin/su").exists()` and bail out
-with "su 不存在" (su not found) when the file was missing. That check is wrong for every
-KernelSU that ships built-in su: `su_compat` rewrites `execve("/system/bin/su")`
-to a memfd-backed blob inside the kernel (the module carries the
-`install su session fd failed` path), so **the file never exists on disk**. The
-same test was used by `info()`, which is why the UI kept reporting KernelSU as
-"not loaded" even when `kernelsu` was sitting in `/proc/modules`.
+Previously, switching devices required rebuilding the APK.
 
-The check is now an actual execution: `su`, `/system/bin/su`,
-`/data/adb/ksu/bin/su` are tried in order, and success means `id` reports
-`uid=0` (the user service itself runs as shell/2000, so nothing else can produce
-it). On failure the first real error is printed instead of a guess. `info()`
-uses the same helper, and tapping "加载 KernelSU" (Load KernelSU) once KSU is
-active re-runs the verification instead of re-running the exploit, which would
-only park another zombie. `UserServiceArgs.version` goes 9 → 10.
+Now, configuration profiles can be pushed to `/data/local/tmp/conf.d` or imported directly through the UI.
 
-### 6. vivo tail work, opt-in per device (`0.66`)
+Before execution, the profile is checked against `uname -r`. If the kernel release does not match, execution is rejected immediately.
 
-OriginOS kills a process on `sys_exit` if its cred was just changed, and keeps a
-`riskdetect` watchdog around; both break `su` right after it starts working.
-The fix is a tail stage, but it must never fire on a ColorOS/other device, so it
-is gated three times:
+The application would rather refuse to run than use another device's offsets to write to kernel memory.
 
-1. the app sends `TIMER_VIVO=0` unless the device is vivo (or the user forces it
-   on in **vivo 适配** (vivo adaptation) on the details card);
-2. the conf must carry `vivo_disarm = 1`;
-3. the conf must also carry a plausible `sys_exit_tp` (kernel address).
+This also required adding several methods to `IUserService.aidl`, increasing `UserServiceArgs.version` from 7 to 11.
 
-When all three pass, the fake stage zeroes `__tracepoint_sys_exit.funcs`
-(`+0x48`, derived from `vr.ko` relocations) before the worker execs `ksud`, and
-the ksud script runs `stop riskdetect` first. The `funcs` pointer is what the
-tracepoint iterator walks, so a NULL there disables every vendor callback on
-that tracepoint without touching their bookkeeping.
+Shizuku uses this version number to cache user-service processes. An old process may fail to deserialize the updated AIDL interface, so the version must be incremented whenever a new method is added.
 
-Confs for non-vivo kernels simply do not have those two keys, which is why the
-same binary stays a no-op there.
+### 3. On-Device Kernel Profile Derivation
 
-### 7. ADB mode: no Shizuku (`0.69`)
+Three classes, approximately 1.4K lines in total:
 
-Shizuku was never a permission source; it is just one way to get a shell-domain
-process. The app can also act as an ADB client itself:
+- `ota/BootImageParser.kt` — Parses boot image versions v2–v4, decompresses gzip / lz4 / lz4-legacy kernels, and locates the arm64 `Image`.
+- `ota/KallsymsExtractor.kt` — Reconstructs compressed kallsyms data from the kernel image, including token tables, markers, names, offsets, and relative bases.
+- `ota/Deriver.kt` — Generates a complete configuration profile using symbols and BTF data.
 
-- **连接方式** (Connection) on the details card switches between *Shizuku* and
-  *ADB 直连* (ADB direct).
-- Pairing follows Shizuku's pattern: the app posts a **notification with an
-  inline input** and you type the 6-digit code from *Developer options →
-  Wireless debugging → Pair device with pairing code* right in the shade. That
-  way the system pairing dialog never leaves the foreground.
-- The port is not entered anywhere: `_adb-tls-pairing._tcp` is discovered over
-  mDNS **after** the code arrives (the service is only advertised while the
-  dialog is open). Pairing itself is SPAKE2 + TLS; the RSA key and self-signed
-  cert live in the app's private directory (`0600`, generated on first use).
-- Declining the notification permission (Android 13+) falls back to the old
-  manual dialog: pairing port + code.
-- The connect port is **not** entered: after pairing, the client discovers
-  `_adb-tls-connect._tcp` over mDNS. Ports change per boot, the pairing key does
-  not.
-- One tap then deploys `assets/timer` + the matching conf to
-  `/data/local/tmp`, runs `timer --conf timer.conf fake`, polls `timer.log`
-  and finally runs `su -c id`.
+**Verification:** Two real `boot.img` files were used to generate profiles. The results were compared field by field against manually created configuration profiles across 20 fields, with an exact match.
 
-The exploit binary and conf are untouched — only the shell provider changed.
+Starting with version `0.84`, task_struct allocation-site discovery follows this lookup chain:
 
-Built with [LibADB](https://github.com/MuntashirAkon/libadb-android) 3.1.1
-(pure Java), bcprov 1.81 (LibADB's SPAKE2 needs its `crypto` package) and
-spake2-android. The self-signed client certificate is built by hand
-(`SelfSignedCert`, ~140 lines of DER) instead of bcpkix: on-device, ART
-rejected `JcaContentSignerBuilder` and pairing died with
-`NoClassDefFoundError`. Dropping bcpkix also removed 270 KB from the APK.
+`copy_process` → `dup_task_struct` → `kernel_clone` → `_do_fork`
 
-Limits: Android 11+ only (wireless debugging is TLS), mDNS must work on the
-ROM (there is no manual host:port TLS path in LibADB), and wireless debugging
-has to be re-enabled after every reboot.
+Whether the compiler inlines `dup_task_struct` into `copy_process` depends on the kernel build.
 
-### 8. Derive a conf on a PC (`tools/derive/`)
+For example:
 
-The device can derive its own conf (section 3), but `tools/derive/` does the
-same job on a PC, starting from a `boot.img`, an OTA payload, or a bare
-`Image` — no working device required:
+- Inlined: 6.1.157 / 6.6.118
+- Not inlined: 6.1.141-…-g43b5e9582321 and 6.1.145
+
+Searching only `copy_process` would cause the latter kernels to fail with a `kmem_cache_alloc_node` not found error, preventing the entire configuration profile from being generated.
+
+### 4. Manual KernelSU Manager Selection
+
+Automatic detection remains the default.
+
+However, when automatic detection fails, users can manually specify the manager.
+
+The override file is:
+
+`/data/local/tmp/ksud.pkg.override`
+
+Five package identifiers are supported:
+
+- `kernelsu`
+- `ksunext`
+- `sukisu`
+- `baka`
+- `fina`
+
+### 5. KernelSU Verification Based on Actual Execution
+
+Upstream (and this fork before version 0.62) checked whether `/system/bin/su` existed to determine KernelSU availability.
+
+This inevitably produces false negatives with KernelSU-Next.
+
+Its `su` implementation is **built into the kernel**. `sucompat` intercepts the path through `do_execveat_common`, replaces it with an in-kernel blob, and launches the process using memfd. Therefore, the file does not actually exist on disk.
+
+The new implementation uses a staged execution-based verification process:
+
+1. `su`
+2. `/system/bin/su`
+3. `/data/adb/ksu/bin/su`
+4. `ksud su`
+
+Success is confirmed only when the command actually returns `uid=0`.
+
+If all attempts fail, the first actual error message is reported.
+
+When root is already active, pressing the main button again only re-verifies `su` availability without rerunning the exploit.
+
+### 6. vivo Cleanup Mechanism (Opt-in)
+
+OriginOS installs a callback on `sys_exit` that checks whether the exiting process has modified credentials.
+
+Once root is obtained, the callback can terminate `ksud` / `su` as they exit.
+
+The `riskdetect` service also monitors this behavior.
+
+Two cleanup operations are required, and **both must happen before ksud starts**:
+
+1. Clear `__tracepoint_sys_exit.funcs` (`+0x48`). The iterator skips the callback list when it encounters `NULL`, preventing the vendor callbacks attached to this tracepoint from executing.
+2. Run `stop riskdetect`.
+
+Order matters: clear the callbacks first, then load KernelSU.
+
+Clearing them after KernelSU has loaded would also remove KernelSU's own `tp_marker`.
+
+Three safeguards prevent this mechanism from affecting other devices:
+
+- `TIMER_VIVO`, passed by the application.
+- `vivo_disarm=1` in the configuration profile.
+- `sys_exit_tp` must fall within the kernel mapping range.
+
+Non-vivo devices return at the first check. The number of planted timers remains unchanged compared to the previous version.
+
+### 7. ADB Mode: No Shizuku Required
+
+Shizuku has never been the source of elevated privileges. It simply provides a way to obtain a shell.
+
+This fork allows the application to act as its own ADB client and connect to the local adbd instance.
+
+Key implementation details:
+
+- Pairing uses SPAKE2 + TLS, following the same approach as Android 11+ Wireless Debugging.
+- **The pairing code is entered through the notification shade** using `RemoteInput`, providing an interaction similar to Shizuku without bringing the system pairing dialog to the foreground.
+- The connection port is discovered automatically through mDNS using `_adb-tls-connect._tcp` after pairing. The port changes across reboots, while the pairing keys remain valid.
+- The one-tap workflow:
+  - Deploy `assets/timer` and the matching configuration profile.
+  - Run `am kill-all`.
+  - Launch the fake process using `nohup`.
+  - Poll the logs.
+  - Verify root using `su -c id`.
+
+The exploit binary and configuration profiles remain completely unchanged. Only the shell provider has been replaced.
+
+The original Shizuku mode is fully preserved.
+
+### 8. PC-Side Profile Derivation Tools
+
+`tools/derive/`
+
+The device can derive its own profile, but this PC-side tool performs the same operation when only a `boot.img` or OTA package is available and no compatible device is accessible.
 
 ```bash
 pip install capstone numpy
 python tools/derive/cve98260_auto.py boot.img --out profiles/
 ```
 
-It prints a verdict (`USABLE` / `INCOMPLETE` / `PATCHED` / `FAIL`) plus
-`<release>.timer.conf`, ready to drop into `app/src/main/assets/conf/`.
-`tools/derive/README.md` documents where every field comes from;
-`tools/derive/PORTING.md` walks through adding a new device.
+The tool reports one of the following statuses:
 
-Verified against four real images. For
-`6.1.141-android14-11-o-g6ed3e67335d5` the generated conf is byte-identical
-to the shipped one apart from the timestamp.
+- `USABLE`
+- `INCOMPLETE`
+- `PATCHED`
+- `FAIL`
 
-### Behaviour differences
+It also generates a `<release>.timer.conf` file that can be placed directly into `app/src/main/assets/conf/`.
 
-| Scenario | Upstream | This branch |
-|---|---|---|
-| Device with a built-in conf | works | works, same code path |
-| Device without one | rebuild the APK | import a conf, or derive it from `boot.img` on the phone |
-| Second attempt in the same boot | — | blocked by `.lock2`; reboot first |
+For more details:
+
+- Field definitions and sources: `tools/derive/README.md`
+- Complete device porting guide: `tools/derive/PORTING.md`
 
 ---
 
-## Why the app needs Shizuku
+## Behavior Comparison
 
-An app runs as `untrusted_app` and cannot read `/sys/kernel/tracing`, which the
-exploit needs for its leak and trigger. TimerRoot therefore starts a **Shizuku
-user service**, which Shizuku runs as the shell user (`uid 2000`,
-`u:r:shell:s0`). The exploit binary executes inside that process, so it gets
-the same environment it would have from `adb shell`.
+| Scenario | Upstream | This Fork |
+|---|---|---|
+| Linux 6.6 / 6.12 kernels | Works normally | Identical behavior (new fields are not accessed) |
+| Linux 6.1 without a matching profile | Not supported | Execution is rejected before startup; no memory writes |
+| Linux 6.1 with a matching profile | Not supported | Works normally |
+| Shizuku not installed | Not available | Supported through direct ADB mode |
+| vivo / iQOO | Root may be terminated after escalation | Automatic cleanup mechanism |
+| Devices with `panic_on_warn=1` | Crash during credential escalation | Clears the relevant callback before continuing (same fix as GhostKey) |
 
-```
-MainActivity (untrusted_app)
-  └─ Shizuku user service (uid 2000, u:r:shell:s0)
-       ├─ extracts assets/timer to /data/local/tmp/timer
-       └─ runs it; on success keeps /system/bin/sh alive
-```
+---
 
-## Requirements
+## Quick Start
 
-- Android 12+ (`minSdk 30`), arm64
-- [Shizuku](https://shizuku.rikka.app/) running (start it from the Shizuku app
-  via wireless debugging, or over ADB)
-- [KernelSU](https://github.com/tiann/KernelSU) manager installed, for the
-  `Load KernelSU` path
-- A kernel build the exploit was ported to. The upstream binary targets
-  `6.12.69-android16-6-g242e1a07f878-ab15865446-4k`; see below.
+**ADB Mode (No Shizuku Required)**
 
-## Getting the exploit binary
-
-TimerRoot expects the compiled exploit at `app/src/main/assets/timer`:
-
-```bash
-git clone https://github.com/YuKongA/CVE-2026-98260
-cp CVE-2026-98260/timer/timer app/src/main/assets/timer
+```text
+Install APK → Enable Wireless Debugging in Developer Options
+→ Tap "Pair and Connect" in the app
+→ Enter the 6-digit pairing code from the notification shade
+→ Tap "One-Tap Root + KernelSU"
+→ Open the manager and grant authorization
+→ Reboot when finished
 ```
 
-or
+**Shizuku Mode**
 
-```powershell
-scripts/fetch-timer.ps1
+```text
+Install and start Shizuku → Open the app (automatic connection and preparation)
+→ Tap "One-Tap Root + KernelSU"
+→ Open the manager and grant authorization
+→ Reboot when finished
 ```
 
-The binary is MIT licensed by its authors; only use it on hardware you own, and
-only when your kernel matches the build it was ported to.
+Rebooting is the only clean way to reset the temporary environment. Parked processes and KernelSU are removed after a reboot.
 
-## Build
+---
 
-### Android Studio / Gradle
+## Version History
 
-Open the project and build, or:
+Changes since version 0.63:
 
-```bash
-./gradlew assembleDebug
-```
-
-The project needs the Android SDK with platform 36 and build-tools 36. The
-Shizuku API is pulled from Maven (`dev.rikka.shizuku:api`).
-
-### Without Gradle
-
-`scripts/build.ps1` builds and signs an APK with just the SDK, `javac`, `d8`,
-`aapt2` and `apksigner`. It vendors nothing: it compiles the app together with
-the Shizuku API sources, so clone those first:
-
-```powershell
-git clone https://github.com/RikkaApps/Shizuku-API
-scripts/build.ps1 -Sdk "C:\Users\<you>\AppData\Local\Android\Sdk"
-```
-
-## Usage
-
-### 1. Start Shizuku
-
-Shizuku has to be running before TimerRoot can do anything: it is the process
-that provides the shell user the exploit needs. Shizuku stops on every reboot,
-so this is the first step each time.
-
-**Wireless debugging (no PC after the first pairing)**
-
-1. Enable developer options: Settings -> About device -> tap *Build number* 7x.
-2. Settings -> System -> Developer options -> **Wireless debugging** -> on.
-3. Open the Shizuku app -> **Start** -> *Start via wireless debugging*.
-4. Allow the notification, then in *Pair device with pairing code* enter the
-   6-digit code shown on the phone.
-5. Shizuku reports "Shizuku is running" (the notification says the server is up).
-
-**Over USB**
-
-With the phone connected and USB debugging authorised:
-
-```bash
-adb shell sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh
-```
-
-Newer Shizuku releases may not ship that script any more; if it is missing, use
-the wireless debugging route above.
-
-Check that the server is up:
-
-```bash
-adb shell ps -A | grep shizuku_server
-# shell  12345  1  ...  shizuku_server
-```
-
-`ps` showing only `moe.shizuku.privileged.api` means the manager app is open but
-the server is **not** running; the exploit cannot start until it is.
-
-### 2. First launch
-
-1. Open TimerRoot.
-2. When Shizuku asks *Allow TimerRoot to access Shizuku?*, choose
-   **Allow all the time**.
-3. The card turns **Ready** (Shizuku connected, no root yet). If it still says
-   `Not connected`, press `Shizuku` in the tools row to request again.
-
-### 3. Prepare (automatic)
-
-Nothing to press. As soon as Shizuku grants access the app extracts
-`assets/timer` to `/data/local/tmp/timer`, picks the conf whose `release`
-matches `uname -r` exactly, locates `ksud`, and runs `am kill-all; sync`.
-The `准备` (Prepare) pill in Tools only repeats it.
-
-If the card says `conf=none`, this build has no profile for that kernel: import
-one, or derive it from the OTA link (see above).
-
-### 4. One tap: root + KernelSU
-
-Press **一键 root + KernelSU** (One tap: root + KernelSU). A single exploit
-run does the whole job:
-
-```
-[+] slide=0x1988600000 (probe)
-[+] panic_on_warn zero-written (value unreadable)
-[+] fake cred armed: task=... cred=... mode=fake
-[+] selinux after write: enforce=0
-[fake] worker setresgid=0 setresuid=0 uid=0 euid=0
-[rootd] listening /data/local/tmp/rootd.sock uid=0 euid=0
-[ksu] try: late-load --kmi android14-6.1 --allow-shell --package-name ...
-[ksu] rc=0
-KSU_LOADED
-—— 验证 su ——
-module: kernelsu ...
-via: su
-id: uid=0(root) ... context=u:r:ksu:s0
-```
-
-The `—— 验证 su ——` line is the script's own separator, printed in Chinese;
-everything below it is the su verification that follows `ksud late-load`.
-
-The success sheet offers **打开管理器** (Open manager — grant apps / load
-modules) and **重启设备** (Reboot).
-
-Why one run instead of two: the fake-cred stage is the only one that ends with
-full capabilities and SELinux permissive, which is exactly what `ksud
-late-load` needs. The old shell-only run is still there as **只获取 root
-Shell** (Shell only) for troubleshooting, but it is no longer a prerequisite —
-pressing it first just parks a second process for nothing.
-
-### 5. Reboot
-
-Use the `重启设备` (Reboot) button in the success sheet, or the same action
-when a run fails. Rebooting is the only clean way to remove parked processes and unload
-KernelSU.
-
-After rebooting, start again from step 1: Shizuku is stopped and KernelSU is
-gone.
-
-The status card reflects what is actually live, detected by running
-`su -c id` and checking for `u:r:ksu:s0`:
-
-| card | meaning |
+| Version | Highlights |
 |---|---|
-| Not connected | Shizuku is not running / not bound |
-| Ready | Shizuku connected, no root yet |
-| Root shell | `uid=0`, `u:r:shell:s0` |
-| Jailbreak mode | KernelSU loaded, `su` works in `u:r:ksu:s0` |
+| 0.63-suverify | KernelSU detection switched to actual `su` execution |
+| 0.64-onetap | Combined two exploit stages into a single execution |
+| 0.65 | Replaced device-specific naming with role-based naming |
+| 0.66-vivo | Added automatic vivo detection and cleanup |
+| 0.67 | Fixed OTA input field retaining the previous URL |
+| 0.68 | Added built-in GT5 Pro configuration profile |
+| 0.69-adb | Integrated an ADB client |
+| 0.70-paircode | Moved pairing code input to the notification shade |
+| 0.71-ace6 | Added Ace6 (6.6.118) profile; fixed incorrect derivation results on 6.6 |
+| 0.72-tls | Replaced self-signed certificate generation with pure JDK implementation; removed bcpkix; added three pre-pairing checks |
+| 0.73-pair | Removed hardcoded `127.0.0.1` during pairing; now uses the address reported by mDNS and starts the watcher earlier |
+| 0.78-pairing | Fixed pairing by adding `libspake2.so` and using `targetSdk 29` to bypass hidden API restrictions |
 
+---
 
-## Safety
+## Known Limitations
 
-This is a kernel exploit. Read this before pressing anything.
+- **Pairing and connection depend on mDNS.** Some ROMs restrict NSD, preventing Wireless Debugging services from being discovered. LibADB does not expose an interface for specifying a `host:port` and connecting directly over TLS, so there is currently no workaround through this implementation.
+- Wireless Debugging must be enabled again after each reboot. Pairing keys are retained, so reconnection usually works without pairing again.
+- On the Linux 6.1.141 line, **different devices require separate configuration profiles even when their kernel release strings are identical**. GT6 and GT5 Pro share 19 of 20 fields, but `timer_site` differs. Reusing the wrong profile may result in incorrect kernel memory writes.
+- Only four configuration profiles have undergone static verification. Neo7 and K12s have also been tested on real devices. GT6 and GT5 Pro have not yet been tested on physical hardware. Before the first run, make sure you have a reliable way to reboot the device if necessary.
 
-- **Do not kill a parked process.** The exploit keeps a process alive with the
-  fake credential page pinned in socket buffers. Reaping it can panic the
-  kernel. Reboot is the only clean way to remove it.
-- **A reboot clears everything**: KernelSU, the root shell and the parked
-  processes. That is the intended way to stop.
-- **SELinux is left permissive** until the next reboot.
-- A failed attempt leaves a stale timerqueue node; other apps may crash until
-  you reboot.
-- Only use this on a device you own or are explicitly allowed to modify.
-
-## Layout
-
-```
-app/src/main/java/com/kpgc/timerroot/MainActivity.java   UI and state
-app/src/main/java/com/kpgc/timerroot/UserService.java    runs as the shell user
-app/src/main/aidl/com/kpgc/timerroot/IUserService.aidl   service interface
-app/src/main/assets/timer                                exploit binary (not in git)
-scripts/build.ps1                                        Gradle-free build
-```
-
-## Credits
-
-- Exploit: [YuKongA/CVE-2026-98260](https://github.com/YuKongA/CVE-2026-98260)
-  (MIT), based on work by woshigenm and the other 98260 ports.
-- [Shizuku](https://github.com/RikkaApps/Shizuku) and
-  [Shizuku-API](https://github.com/RikkaApps/Shizuku-API) (Apache-2.0) by Rikka.
-- KernelSU (GPL-2.0) for the late-load path.
+---
 
 ## License
 
-MIT for the app code in this repository. The exploit binary and the Shizuku API
-keep their own licenses.
+The upstream project is licensed under MIT. See [LICENSE](LICENSE).
+
+`native/timer.c` is derived from rikumi/TimerRoot and is also licensed under MIT. Its original attribution is retained in the file header.
