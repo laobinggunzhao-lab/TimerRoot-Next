@@ -1,8 +1,6 @@
-# TimerRoot（中文自述）
+# TimerRoot-Next（中文自述）
 
 [English](README.md) · **简体中文**
-
-**下载**：[最新 Release](https://github.com/173808933/TimerRoot/releases/latest) · [全部版本](https://github.com/173808933/TimerRoot/releases)
 
 > 上游 `kpgc10kai/TimerRoot` 没有发布任何 release，APK 只在这个 fork 里。
 > 如果你从 "forked from …" 点进了上游，看到空的 Releases 是正常的。
@@ -159,23 +157,6 @@ python tools/derive/cve98260_auto.py boot.img --out profiles/
 
 ---
 
-## 内置的 6 份 conf
-
-装好即用，按 `uname -r` **精确匹配**选一份；匹配不上就拒绝启动。
-
-| release | 设备 | 状态 | md5 |
-|---|---|---|---|
-| `6.1.157-android14-11-o-ga43993466696` | realme Neo7 | 实机跑通 | `a56caf2536534002c0304074859aef30` |
-| `6.1.157-android14-11-o-g78ff3c4bea38` | OPPO Find X7 Ultra（ColorOS 17） | conf 已推导，未上机 | `7b1c035e93678f361bc65f5f083383a6` |
-| `6.1.141-android14-11-o-g7598c3221214` | realme GT6 | conf 已核对，未上机 | `5f2af76f2f7f4ea6a9c049856f0eaede` |
-| `6.1.141-android14-11-o-gffc54a6d2287` | OPPO K12s | 实机跑通（纯 OTA 推导） | `9899848234c8c0ff8e56ce4d036d3fb5` |
-| `6.1.141-android14-11-o-g6ed3e67335d5` | realme GT5 Pro | conf 已推导，未上机 | `5524be65f454a10c72ea8efe73ba12c2` |
-| `6.6.118-android15-8-g9bc34d5b0c79-abogki537459655-4k` | OPPO Ace6 | conf 已推导，未上机 | `fa4feeec40599b61e439b0f93119a870` |
-
-没有你的机型？用第 3 条（设备端）或第 8 条（PC 端）自己生成一份。
-
----
-
 ## 最短使用路径
 
 **ADB 模式（不装 Shizuku）**
@@ -197,17 +178,6 @@ python tools/derive/cve98260_auto.py boot.img --out profiles/
 重启是唯一干净的清理方式：park 着的进程和 KernelSU 都随之消失。
 
 ---
-
-## 发布
-
-| 版本 | versionCode | APK | 大小 | md5 |
-|---|---|---|---|---|
-| `0.78-pairing` | 81 | `TimerRoot-0.78-pairing.apk` | 3,767,817 B | `55b59a9600273098ede1fd62f399df01` |
-| `0.73-pair` | 74 | `TimerRoot-0.73-pair.apk` | 3,681,519 B | `dc1640f040e646c8b3da6a195788b007` |
-| `0.72-tls` | 73 | `TimerRoot-0.72-tls.apk` | 3,681,519 B | `110b93e0acbcffe5bb63404ff6843601` |
-| `0.71-ace6` | 72 | `TimerRoot-0.71-ace6.apk` | 3,951,854 B | `bd64af1e273b766701d6fb10e7dc182f` |
-| `0.70-paircode` | 71 | `TimerRoot-0.70-paircode.apk` | 3,951,738 B | `f96cd302e16dbe994735b03101293c9b` |
-
 版本推进（0.63 起）：
 
 | 版本 | 要点 |
