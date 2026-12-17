@@ -14,21 +14,6 @@
 本仓库包含完整源码：exploit 本体（`native/timer.c`、`native/build.sh`）、
 每内核 conf 配置、预编译的 `app/src/main/assets/timer`、Java/Kotlin 应用，
 以及 `tools/derive` 推导工具。实测设备上一次提权 **10 秒内**完成。
-
----
-
-## 与上游的关系
-
-| | |
-|---|---|
-| 上游 | [kpgc10kai/TimerRoot](https://github.com/kpgc10kai/TimerRoot) |
-| 分叉点 | `main`（上游镜像 `b97535b`） |
-| 本仓库 | `173808933/TimerRoot`，分支 **`conf-driven`** |
-| exploit 源码 | 基于 [rikumi/TimerRoot](https://github.com/rikumi/TimerRoot) 的 conf 驱动版，收在 `native/timer.c` |
-
-**全部是增量改动。** 不使用这些新特性的设备（6.6 / 6.12 内核）走的是上游原代码路径，
-行为不变。下面每一条都对应一个可查的提交。
-
 ---
 
 ## 相对上游的 8 项改动
