@@ -16,20 +16,6 @@ This repository includes the complete source code: the exploit implementation (`
 
 On tested devices, the entire privilege-escalation process completes in **under 10 seconds**.
 
----
-
-## Relationship with Upstream
-
-| | |
-|---|---|
-| Upstream | [kpgc10kai/TimerRoot](https://github.com/kpgc10kai/TimerRoot) |
-| Fork point | `main` (upstream mirror `b97535b`) |
-| This repository | `173808933/TimerRoot`, branch **`conf-driven`** |
-| Exploit source | Conf-driven implementation based on [rikumi/TimerRoot](https://github.com/rikumi/TimerRoot), included in `native/timer.c` |
-
-**All changes are incremental.** Devices that do not use these new features (Linux 6.6 / 6.12 kernels) continue to follow the original upstream code path with unchanged behavior.
-
-Each change listed below corresponds to a verifiable commit.
 
 ---
 
