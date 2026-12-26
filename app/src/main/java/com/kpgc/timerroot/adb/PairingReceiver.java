@@ -21,7 +21,7 @@ public class PairingReceiver extends BroadcastReceiver {
 
     private static final String TAG = "TimerRootPair";
 
-    public static final String ACTION_PAIR = "com.kpgc.timerroot.action.PAIR";
+    public static final String ACTION_PAIR = "com.TimerRoot.Next.action.PAIR";
     public static final String KEY_CODE = "pair_code";
     private static final String PREF_PAIRING_STATE = "adb_pairing_state";
     private static final String KEY_PAIRED_ONCE = "paired_once";

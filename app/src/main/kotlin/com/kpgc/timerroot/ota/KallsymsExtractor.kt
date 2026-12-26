@@ -37,7 +37,7 @@ package com.kpgc.timerroot.ota
  *
  * 5. **符号名必须剥掉首位类型字符**（t/T/d/D/b/B/r/R/a/A），否则查不到目标符号。
  */
-internal object KallsymsExtractor {
+object KallsymsExtractor {
 
     class KallsymsError(message: String) : RuntimeException(message)
 

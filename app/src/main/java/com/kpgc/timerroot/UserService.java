@@ -11,6 +11,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.BufferedWriter;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
@@ -26,7 +27,7 @@ public class UserService extends IUserService.Stub {
 
     /** 产品版本标记：与 APK versionName 共用固定版本源。 */
     private static final String BUILD = BuildConfig.VERSION_NAME;
-    private static final String PKG = "com.kpgc.timerroot";
+    private static final String PKG = "com.TimerRoot.Next";
     private static final String BIN = "/data/local/tmp/timer";
     /** 默认 conf 路径；实际使用 confPath，写入失败时会换成备用名。 */
     private static final String CONF = "/data/local/tmp/timer.conf";
@@ -52,7 +53,9 @@ public class UserService extends IUserService.Stub {
      * 设备上同时装了两个管理器、或者某个普通 app 恰好打包了 libksud.so 时用得上。
      */
     private static final String KSU_OVERRIDE = "/data/local/tmp/ksud.pkg.override";
-    private static final int MAX_OUTPUT = 20000;
+    private static final int MAX_OUTPUT = 256 * 1024;
+    private static final int MAX_LOG_TAIL_BYTES = 256 * 1024;
+    private static final int MAX_LOG_EXPORT_BYTES = 16 * 1024 * 1024;
 
     private Process rootProcess;
     private BufferedWriter rootInput;
@@ -156,7 +159,10 @@ public class UserService extends IUserService.Stub {
 
     @Override
     public String run(String args) {
+        long startedAt = android.os.SystemClock.elapsedRealtime();
         try {
+            android.util.Log.i("TimerRoot", "[launcher] run begin args=" + args
+                    + " conf=" + confPath + " vivo=" + (vivoMode.isEmpty() ? "conf" : vivoMode));
             ProcessBuilder pb = new ProcessBuilder(
                     "/system/bin/sh", "-c",
                     BIN + " --conf " + confPath + " " + args + " 2>&1");
@@ -164,61 +170,68 @@ public class UserService extends IUserService.Stub {
             pb.redirectErrorStream(true);
             applyVivoEnv(pb);
             Process p = pb.start();
-            String text = readAll(p.getInputStream());
+            FutureTask<String> output = new FutureTask<>(
+                    () -> readAndDrain(p.getInputStream(), MAX_OUTPUT));
+            Thread reader = new Thread(output, "TimerRoot-NativeOutput");
+            reader.setDaemon(true);
+            reader.start();
             if (!p.waitFor(90, TimeUnit.SECONDS)) {
-                return text + "\n[超时] 90 秒仍未结束 —— 不要 kill，重启清理";
+                android.util.Log.w("TimerRoot", "[launcher] run timeout elapsed_ms="
+                        + (android.os.SystemClock.elapsedRealtime() - startedAt)
+                        + " args=" + args);
+                return "[launcher] timeout elapsed_ms="
+                        + (android.os.SystemClock.elapsedRealtime() - startedAt)
+                        + " exit=still_running output_reader=active";
             }
-            return text;
+            String text = output.get(5, TimeUnit.SECONDS);
+            int exit = p.exitValue();
+            long elapsed = android.os.SystemClock.elapsedRealtime() - startedAt;
+            android.util.Log.i("TimerRoot", "[launcher] run end exit=" + exit
+                    + " elapsed_ms=" + elapsed + " args=" + args);
+            return "[launcher] args=" + args + " conf=" + confPath + " exit=" + exit
+                    + " elapsed_ms=" + elapsed + "\n" + text;
         } catch (Throwable t) {
+            android.util.Log.e("TimerRoot", "[launcher] run exception args=" + args, t);
             return "运行失败：" + t;
         }
     }
 
     @Override
     public String runDetached(String args) {
+        long startedAt = android.os.SystemClock.elapsedRealtime();
         try {
             String env = vivoMode.isEmpty() ? "" : "TIMER_VIVO=" + vivoMode + " ";
-            String cmd = "cd /data/local/tmp && " + env + "setsid " + BIN + " --conf " + confPath
-                    + " " + args + " >" + LOG + " 2>&1 </dev/null &";
-            Runtime.getRuntime().exec(new String[]{"/system/bin/sh", "-c", cmd});
+            String header = "[launcher] begin args=" + args + " conf=" + confPath
+                    + " uid=" + android.system.Os.getuid() + " vivo="
+                    + (vivoMode.isEmpty() ? "conf" : vivoMode);
+            String launch = "cd /data/local/tmp && : > " + LOG + " && printf '%s\\n' "
+                    + shellQuote(header) + " >> " + LOG + " && " + env + "setsid " + BIN
+                    + " --conf " + confPath + " " + args + " >>" + LOG
+                    + " 2>&1 </dev/null &";
+            Process launcher = Runtime.getRuntime().exec(
+                    new String[]{"/system/bin/sh", "-c", launch});
+            boolean exited = launcher.waitFor(2, TimeUnit.SECONDS);
+            int exit = exited ? launcher.exitValue() : -1;
+            android.util.Log.i("TimerRoot", "[launcher] detached dispatch exit=" + exit
+                    + " exited=" + exited + " elapsed_ms="
+                    + (android.os.SystemClock.elapsedRealtime() - startedAt)
+                    + " args=" + args + " conf=" + confPath);
             Thread.sleep(500);
             return readLogTail();
         } catch (Throwable t) {
+            android.util.Log.e("TimerRoot", "[launcher] detached exception args=" + args, t);
             return "启动失败：" + t;
         }
     }
 
     @Override
     public String readLog() {
-        try (FileInputStream in = new FileInputStream(LOG)) {
-            // 1 MB 上限：原来的 20 KB 只读了文件头，fake 路线最关键的结尾会被裁掉
-            return readAll(in, 1024 * 1024);
-        } catch (Throwable t) {
-            return "";
-        }
+        return readTail(new File(LOG), MAX_LOG_TAIL_BYTES);
     }
 
     @Override
     public String readLogTail() {
-        final int maxBytes = 32 * 1024;
-        try {
-            File file = new File(LOG);
-            long length = file.length();
-            long start = Math.max(0, length - maxBytes);
-            try (FileInputStream in = new FileInputStream(file)) {
-                long skipped = 0;
-                while (skipped < start) {
-                    long n = in.skip(start - skipped);
-                    if (n <= 0) {
-                        break;
-                    }
-                    skipped += n;
-                }
-                return readAll(in, maxBytes);
-            }
-        } catch (Throwable t) {
-            return "";
-        }
+        return readTail(new File(LOG), 1024 * 1024);
     }
 
     @Override
@@ -370,12 +383,14 @@ public class UserService extends IUserService.Stub {
             File f = new File(LOG);
             if (f.isFile() && f.length() > 0) {
                 sb.append("\n===== /data/local/tmp/timer.log =====\n");
-                try (FileInputStream in = new FileInputStream(f)) {
-                    sb.append(readAll(in, 1024 * 1024));
-                }
+                sb.append(readTail(f, MAX_LOG_EXPORT_BYTES));
             }
             byte[] data = sb.toString().getBytes("UTF-8");
-            String[] dirs = {"/sdcard/Download", "/sdcard", "/data/local/tmp"};
+            String externalRoot = android.os.Environment.getExternalStorageDirectory().getAbsolutePath();
+            String appFiles = new File(externalRoot,
+                    "Android/data/" + PKG + "/files").getAbsolutePath();
+            String[] dirs = {appFiles, new File(externalRoot, "Download").getAbsolutePath(),
+                    externalRoot, "/data/local/tmp"};
             for (String d : dirs) {
                 String out = d + "/timer-" + ts + ".log";
                 try (FileOutputStream fo = new FileOutputStream(out)) {
@@ -529,7 +544,7 @@ public class UserService extends IUserService.Stub {
     private static boolean writeConfText(File f, String text) {
         try (FileOutputStream fo = new FileOutputStream(f)) {
             fo.write(text.getBytes("UTF-8"));
-            f.setReadable(true, false);
+            f.setReadable(true, true);
             return true;
         } catch (Throwable t) {
             return false;
@@ -565,9 +580,9 @@ public class UserService extends IUserService.Stub {
         if (!made) {
             return CONFDIR + " 删不掉也建不了（/data/local/tmp 权限被改过？）";
         }
-        dir.setReadable(true, false);
-        dir.setWritable(true, false);
-        dir.setExecutable(true, false);
+        dir.setReadable(true, true);
+        dir.setWritable(true, true);
+        dir.setExecutable(true, true);
         shell("cp " + bak + "/*.conf " + CONFDIR + "/ 2>/dev/null");
         shell("rm -rf " + bak + " 2>/dev/null");
         return null;
@@ -691,17 +706,18 @@ public class UserService extends IUserService.Stub {
                 return "";
             }
             long size = log.length();
-            String dir = "/sdcard/Android/data/" + PKG + "/files";
+            String dir = new File(new File(android.os.Environment.getExternalStorageDirectory(),
+                "Android/data/" + PKG), "files").getAbsolutePath();
             String dst = dir + "/last-run.log";
             /* 大日志只保留尾部，避免把 install() 的关键路径拖到几十秒。 */
             String r = shell("mkdir -p " + dir + " 2>/dev/null; "
-                    + "toybox timeout 1 tail -c 262144 " + LOG + " > " + dst
+                    + "toybox timeout 3 tail -c 16777216 " + LOG + " > " + dst
                     + " 2>/dev/null; echo __bk=$?").trim();
             if (r.contains("__bk=0")) {
                 return "上一次日志尾部已备份：" + dst + "（原文件 " + size + " 字节）";
             }
             /* 外部目录不可写时退回 /data/local/tmp，等 Shizuku 起来还能导 */
-            shell("toybox timeout 1 tail -c 262144 " + LOG + " > " + LOG
+            shell("toybox timeout 3 tail -c 16777216 " + LOG + " > " + LOG
                     + ".prev 2>/dev/null");
             return "日志备份失败（" + r + "），已保留 " + LOG + ".prev";
         } catch (Throwable t) {
@@ -1080,7 +1096,7 @@ public class UserService extends IUserService.Stub {
                 shell("rm -f " + CONF + " 2>&1");
                 continue;
             }
-            target.setReadable(true, false);
+            target.setReadable(true, true);
             return CONF;
         }
 
@@ -1089,7 +1105,7 @@ public class UserService extends IUserService.Stub {
         try (FileOutputStream out = new FileOutputStream(alt)) {
             out.write(data);
         }
-        alt.setReadable(true, false);
+        alt.setReadable(true, true);
         android.util.Log.w("TimerRoot", "timer.conf 不可写（" + last
                 + "），改用 " + alt);
         return alt.getAbsolutePath();
@@ -1298,17 +1314,54 @@ public class UserService extends IUserService.Stub {
     }
 
     private static String readAll(InputStream in, int limit) throws IOException {
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        return readAndDrain(in, limit);
+    }
+
+    private static String readAndDrain(InputStream in, int limit) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.min(limit, 65536));
         byte[] buf = new byte[8192];
+        long total = 0;
         int n;
-        int total = 0;
         while ((n = in.read(buf)) > 0) {
-            bos.write(buf, 0, n);
             total += n;
-            if (total > limit) {
-                break;
-            }
+            int keep = Math.min(n, Math.max(0, limit - bos.size()));
+            if (keep > 0) bos.write(buf, 0, keep);
         }
-        return bos.toString("UTF-8");
+        String text = bos.toString("UTF-8");
+        return total > limit ? text + "\n[launcher] output truncated captured="
+                + bos.size() + " total=" + total + " bytes\n" : text;
+    }
+
+    private static String readTail(File file, int maxBytes) {
+        if (file == null || !file.isFile()) return "";
+        try (FileInputStream in = new FileInputStream(file)) {
+            long length = file.length();
+            long bytesToRead = Math.min(length, maxBytes);
+            long start = length - bytesToRead;
+            long skipped = 0;
+            while (skipped < start) {
+                long n = in.skip(start - skipped);
+                if (n <= 0) break;
+                skipped += n;
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream((int) bytesToRead);
+            byte[] buf = new byte[8192];
+            long total = 0;
+            while (total < bytesToRead) {
+                int want = (int) Math.min(buf.length, bytesToRead - total);
+                int n = in.read(buf, 0, want);
+                if (n <= 0) break;
+                bos.write(buf, 0, n);
+                total += n;
+            }
+            return bos.toString("UTF-8");
+        } catch (Throwable t) {
+            return "[launcher] log_read_failed path=" + file.getAbsolutePath()
+                    + " error=" + t;
+        }
+    }
+
+    private static String shellQuote(String value) {
+        return "'" + value.replace("'", "'\\''") + "'";
     }
 }

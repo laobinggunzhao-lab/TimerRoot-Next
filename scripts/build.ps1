@@ -105,7 +105,7 @@ New-Item -ItemType Directory -Force -Path $buildConfigDir | Out-Null
 package com.kpgc.timerroot;
 public final class BuildConfig {
     public static final boolean DEBUG = false;
-    public static final String APPLICATION_ID = "com.kpgc.timerroot";
+    public static final String APPLICATION_ID = "com.TimerRoot.Next";
     public static final String BUILD_TYPE = "standalone";
     public static final int VERSION_CODE = $VersionCode;
     public static final String VERSION_NAME = "$VersionName";

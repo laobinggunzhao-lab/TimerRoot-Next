@@ -407,7 +407,9 @@ class BootImageParser {
      */
     private fun decompressLz4Legacy(kernel: ByteArray): ByteArray {
         if (kernel.size < 8) throw ImgExtractError("LZ4 段过短")
-        val parts = ArrayList<ByteArray>()
+        // Append decoded blocks immediately instead of retaining every block and then
+        // joining them (which temporarily doubled the uncompressed kernel footprint).
+        val out = GrowableBuffer()
         var pos = 4
         while (pos + 4 <= kernel.size) {
             var blockSize = u32(kernel, pos).toInt()
@@ -415,20 +417,12 @@ class BootImageParser {
             if (blockSize <= 0) break
             if (pos + blockSize > kernel.size) blockSize = kernel.size - pos
             if (blockSize <= 0) break
-            parts.add(decompressLz4Block(kernel.copyOfRange(pos, pos + blockSize)))
+            val block = decompressLz4Block(kernel.copyOfRange(pos, pos + blockSize))
+            out.write(block, 0, block.size)
             pos += blockSize
         }
-        if (parts.isEmpty()) throw ImgExtractError("LZ4 帧内没有任何块")
-        if (parts.size == 1) return parts[0]
-        var total = 0
-        for (p in parts) total += p.size
-        val out = ByteArray(total)
-        var o = 0
-        for (p in parts) {
-            p.copyInto(out, o)
-            o += p.size
-        }
-        return out
+        if (out.size == 0) throw ImgExtractError("LZ4 帧内没有任何块")
+        return out.toByteArray()
     }
 
     /**

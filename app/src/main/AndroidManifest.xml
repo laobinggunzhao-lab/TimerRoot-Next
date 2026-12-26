@@ -15,6 +15,7 @@
 
     <application
         android:allowBackup="false"
+        android:largeHeap="true"
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
@@ -33,7 +34,7 @@
             android:name=".adb.PairingReceiver"
             android:exported="false">
             <intent-filter>
-                <action android:name="com.kpgc.timerroot.action.PAIR" />
+                <action android:name="com.TimerRoot.Next.action.PAIR" />
             </intent-filter>
         </receiver>
 
@@ -43,7 +44,7 @@
 
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="com.kpgc.timerroot.shizuku"
+            android:authorities="com.TimerRoot.Next.shizuku"
             android:enabled="true"
             android:exported="true"
             android:multiprocess="false"

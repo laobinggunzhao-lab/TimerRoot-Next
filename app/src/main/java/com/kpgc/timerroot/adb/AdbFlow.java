@@ -27,6 +27,8 @@ public final class AdbFlow {
 
     private static final String TMP = "/data/local/tmp";
     private static final String LOG_READ_END = "__TR_TIMER_LOG_READ_END__";
+    private static final int LOG_LIVE_TAIL_BYTES = 262144;
+    private static final int LOG_FINAL_TAIL_BYTES = 8388608;
     private static final String KSUD_PATH = TMP + "/ksud.path";
     private static final String KSUD_LEGACY = TMP + "/ksud";
     private static final String KSUD_PKG = TMP + "/ksud.pkg";
@@ -149,6 +151,11 @@ public final class AdbFlow {
                     + (conf != null ? conf.length + " B" : "（外部导入）") + " 已就位"
                     + (backedUp ? "，上次运行日志已备份到 " + oldLog.getAbsolutePath()
                     : "（无历史日志可备份）"));
+            long ksudT0 = SystemClock.elapsedRealtime();
+            String ksudWarmup = prewarmSelectedKsud(link);
+            addLog(sink, "[adb][prepare] ksud_cache elapsed_s="
+                    + seconds(SystemClock.elapsedRealtime() - ksudT0)
+                    + " status=" + firstLine(ksudWarmup));
             return "准备完成：release=" + rel + "，内核执行漏洞所需 timer 与配置已就位";
         } catch (Throwable t) {
             return "准备失败：" + t;
@@ -169,7 +176,7 @@ public final class AdbFlow {
                 + "if [ -n \"$MATCH_CONF\" ] && [ -f \"$MATCH_CONF\" ]; then cat \"$MATCH_CONF\"; fi; echo; "
                 + "echo '::BEGIN:BACKUP::'; "
                 + "if [ -s " + TMP + "/timer.log ]; then "
-                + "toybox timeout 1 tail -c 262144 " + TMP + "/timer.log > "
+                + "toybox timeout 3 tail -c 16777216 " + TMP + "/timer.log > "
                 + quote(oldLog.getAbsolutePath()) + " 2>/dev/null && echo BACKUP_OK; fi; "
                 // 远端已就位就跳过推送：文件在 /data 持久分区，重启后还在。
                 + "echo '::BEGIN:DEPLOY::'; "
@@ -345,7 +352,8 @@ public final class AdbFlow {
                     + " started=" + started + " cmd_len=" + run.length()
                     + " reply=" + rr.trim());
             if (!started) {
-                String probe = link.exec("tail -c 8192 " + TMP + "/timer.log 2>/dev/null"
+                String probe = link.exec("tail -c " + LOG_LIVE_TAIL_BYTES + " "
+                        + TMP + "/timer.log 2>/dev/null"
                         + "; echo " + LOG_READ_END, 2, LOG_READ_END);
                 probe = stripLogReadEnd(probe);
                 boolean viaLog = probe.contains("[+] pid=") || probe.contains("[scan] timer");
@@ -365,15 +373,16 @@ public final class AdbFlow {
             String log = "";
             String terminalMarker = "";
             long end = System.currentTimeMillis() + 90_000L;
-            // 首轮 150 ms 就能命中 `[+] pid=`，不必等 700 ms；随后逐步放慢到 400 ms。
-            long interval = 150;
+            // 100 ms 快速捕获启动日志，随后最多每 200 ms 查询一次终态。
+            long interval = 100;
             int polls = 0;
             long pollT0 = SystemClock.elapsedRealtime();
             while (System.currentTimeMillis() < end) {
                 Thread.sleep(interval);
-                interval = Math.min(400, interval + 50);
+                interval = Math.min(200, interval + 25);
                 polls++;
-                String probe = link.exec("tail -c 32768 " + TMP + "/timer.log 2>/dev/null"
+                String probe = link.exec("tail -c " + LOG_LIVE_TAIL_BYTES + " "
+                        + TMP + "/timer.log 2>/dev/null"
                         + "; echo " + LOG_READ_END, 5, LOG_READ_END);
                 probe = stripLogReadEnd(probe);
                 if (!probe.isEmpty() && !probe.equals(log)) {
@@ -421,14 +430,14 @@ public final class AdbFlow {
             }
             addLog(sink, "[adb][timing] poll done elapsed_s="
                     + seconds(SystemClock.elapsedRealtime() - pollT0) + " polls=" + polls
-                    + " interval_s=[0.15..0.40] read_end_marker=1 marker="
+                    + " interval_s=[0.10..0.20] read_end_marker=1 marker="
                     + (terminalMarker.isEmpty() ? "none" : terminalMarker));
             /*
              * 只有失败路径才补一次完整日志。KSU_LOADED 已经是明确成功终态，
              * 再 tail 一次会白等 2 s 上限（22:35 那次 3 s 空等就出在这里）。
              */
             if (terminalMarker.isEmpty() || !log.contains(terminalMarker)) {
-                String finalLog = link.exec("tail -c 131072 " + TMP
+                String finalLog = link.exec("tail -c " + LOG_FINAL_TAIL_BYTES + " " + TMP
                         + "/timer.log 2>/dev/null; echo " + LOG_READ_END, 2, LOG_READ_END);
                 finalLog = stripLogReadEnd(finalLog);
                 if (!finalLog.isEmpty()) {
@@ -598,7 +607,7 @@ public final class AdbFlow {
                     + "printf '__TR_SECCOMP__\\n'; "
                     + "grep -m1 Seccomp /proc/self/status | awk '{print $2}'; "
                     + "printf '__TR_SU__\\n'; toybox timeout 2 su -c id 2>&1; "
-                    + "printf '__TR_LOG__\\n'; tail -c 32768 " + TMP
+                    + "printf '__TR_LOG__\\n'; tail -c " + LOG_LIVE_TAIL_BYTES + " " + TMP
                     + "/timer.log 2>/dev/null; "
                     + "printf '__TR_OVERRIDE__\\n'; cat " + KSUD_OVERRIDE
                     + " 2>/dev/null; printf '__TR_PKG__\\n'; cat " + KSUD_PKG
@@ -905,7 +914,7 @@ public final class AdbFlow {
         }
     }
 
-    public static String exportLog(Context ctx) {
+    public static String exportLog(Context ctx, String appLog) {
         try {
             AdbLink link = AdbLink.get(ctx);
             if (!link.shellReady()) {
@@ -915,12 +924,37 @@ public final class AdbFlow {
             if (ext == null) {
                 return "外部目录不可用";
             }
-            File out = new File(ext, "timer.log");
-            String result = link.exec("cp -f " + TMP + "/timer.log "
-                    + quote(out.getAbsolutePath()) + " && echo EXPORT_OK", 20);
-            return result.contains("EXPORT_OK")
-                    ? "日志已导出：" + out.getAbsolutePath()
-                    : "日志导出失败：" + result.trim();
+            File nativeLog = new File(ext, "timer-native-export.tmp");
+            String result = link.exec("if [ -f " + TMP + "/timer.log ]; then cp -f "
+                    + TMP + "/timer.log " + quote(nativeLog.getAbsolutePath())
+                    + " && echo NATIVE_OK; else echo NATIVE_MISSING; fi", 30);
+            if (!result.contains("NATIVE_OK") && !result.contains("NATIVE_MISSING")) {
+                return "原生日志复制失败：" + result.trim();
+            }
+            String ts = new java.text.SimpleDateFormat("MMdd-HHmmss",
+                    java.util.Locale.US).format(new java.util.Date());
+            File out = new File(ext, "timer-" + ts + ".log");
+            try (FileOutputStream stream = new FileOutputStream(out)) {
+                if (appLog != null && !appLog.isEmpty()) {
+                    stream.write("===== TimerRoot App/ADB log =====\n"
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    stream.write(appLog.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    if (!appLog.endsWith("\n")) stream.write('\n');
+                }
+                if (nativeLog.isFile()) {
+                    stream.write("\n===== native timer.log =====\n"
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    try (FileInputStream input = new FileInputStream(nativeLog)) {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = input.read(buf)) > 0) stream.write(buf, 0, n);
+                    }
+                }
+            } finally {
+                if (nativeLog.exists()) nativeLog.delete();
+            }
+            return "日志已导出：" + out.getAbsolutePath() + "（" + out.length()
+                    + " 字节，含 App/ADB 与原生日志）";
         } catch (Throwable t) {
             return "日志导出失败：" + t;
         }
@@ -989,6 +1023,10 @@ public final class AdbFlow {
             if (!override.matches("[A-Za-z0-9._]+")) {
                 return "ksud=指定管理器包名无效（" + override + "）";
             }
+            String cached = cachedKsud(link, override);
+            if (!cached.isEmpty()) {
+                return "ksud 指定管理器缓存命中（" + override + "）\n" + cached;
+            }
             List<String> apks = packageApks(link, override);
             if (apks.isEmpty()) {
                 return "ksud=指定管理器未安装（" + override + "）";
@@ -1018,12 +1056,31 @@ public final class AdbFlow {
         return prepareKsud(link, override, "");
     }
 
+    /** Warm only a user-selected manager; never trigger the expensive auto-scan here. */
+    private static String prewarmSelectedKsud(AdbLink link) {
+        String override = firstLine(link.exec("cat " + KSUD_OVERRIDE + " 2>/dev/null; echo; echo "
+                + KSUD_CHECK_END, 3, KSUD_CHECK_END));
+        if (override.isEmpty()) {
+            return "ksud=未选择管理器，跳过缓存预热";
+        }
+        return prepareKsud(link, override, "");
+    }
+
     /** 缓存只保存原安装路径；验证它仍属于该包当前 base/split 安装目录。 */
     private static String cachedKsud(AdbLink link) {
+        return cachedKsud(link, "");
+    }
+
+    /** 手动指定管理器时额外要求缓存包名完全匹配，失效则回退到重新定位。 */
+    private static String cachedKsud(AdbLink link, String expectedPkg) {
+        String expected = firstLine(expectedPkg);
+        String expectedCheck = expected.isEmpty() ? ""
+                : " && [ \"$PKG\" = " + quote(expected) + " ]";
         String command = "P=$(cat " + KSUD_PATH + " 2>/dev/null); PKG=$(cat " + KSUD_PKG
                 + " 2>/dev/null); A=$(pm path \"$PKG\" 2>/dev/null | head -1 | cut -d: -f2); "
                 + "D=${A%/*}; case \"$P\" in \"$D\"/lib/*) "
-                + "[ -n \"$PKG\" ] && [ -x \"$P\" ] && printf 'KSUD_CACHE\\n%s\\n%s\\n' \"$PKG\" \"$P\";; esac; "
+                + "[ -n \"$PKG\" ] && [ -x \"$P\" ]" + expectedCheck
+                + " && printf 'KSUD_CACHE\\n%s\\n%s\\n' \"$PKG\" \"$P\";; esac; "
                 + "echo " + KSUD_CHECK_END;
         String state = link.exec(command, 5, KSUD_CHECK_END);
         String[] rows = state.split("\\n");

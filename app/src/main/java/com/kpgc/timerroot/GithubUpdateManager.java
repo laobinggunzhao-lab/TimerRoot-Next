@@ -31,9 +31,9 @@ import java.util.concurrent.Executors;
 public final class GithubUpdateManager {
     private static final String TAG = "TimerRootUpdate";
     private static final String MANIFEST_URL =
-            "https://raw.githubusercontent.com/173808933/TimerRoot/fix/adb-prep-completion-marker/latest.json";
+            "https://raw.githubusercontent.com/laobinggunzhao-lab/TimerRoot-Next/fix/adb-prep-completion-marker/latest.json";
     private static final String RELEASE_ASSET_PREFIX =
-            "https://github.com/173808933/TimerRoot/releases/download/";
+            "https://github.com/laobinggunzhao-lab/TimerRoot-Next/releases/download/";
     private static final String PREFS = "github_update";
     private static final String PREF_CACHED_BUILD = "cached_build_id";
     private static final long MAX_MANIFEST_BYTES = 64 * 1024;

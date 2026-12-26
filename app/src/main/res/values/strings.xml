@@ -1,21 +1,28 @@
 <?xml version="1.0" encoding="utf-8" ?>
 <resources>
-    <string name="app_name">TimerRoot Next</string>
+    <string name="app_name">TimerRoot-Next</string>
 
-    <string name="title_home">TimerRoot Next</string>
+    <string name="title_home">TimerRoot-Next</string>
     <string name="title_log">日志</string>
 
     <!-- 启动作者提示 -->
-    <string name="about_title">TimerRoot Next</string>
-    <string name="about_message">改作者：QQ 1029137619\n原作者：酷安 @Lefteris</string>
+    <string name="about_title">TimerRoot-Next</string>
+    <string name="about_message">二改开发：QQ 1029137619\n原开发者：酷安 @Lefteris</string>
     <string name="about_ok">知道了</string>
 
     <!-- 状态总览 -->
-    <string name="status_disconnected">ADB 未连接</string>
+    <string name="status_disconnected">ADB无线调试未连接</string>
     <string name="status_connected">Shizuku 已连接</string>
     <string name="status_ready">就绪</string>
     <string name="status_rooted">Root 已获取</string>
     <string name="status_failed">Root 失败</string>
+    <string name="status_shizuku_connecting">Shizuku 正在运行，连接中…</string>
+    <string name="status_shizuku_grant">Shizuku 正在运行，请授予权限</string>
+    <string name="status_start_shizuku">请先启动 Shizuku</string>
+    <string name="detail_expand">设备详情，已收起，点击展开</string>
+    <string name="detail_collapse">设备详情，已展开，点击收起</string>
+    <string name="detail_expanded">设备详情已展开</string>
+    <string name="detail_collapsed">设备详情已收起</string>
 
     <!-- 引导 -->
     <string name="guide_title">步骤</string>
@@ -26,7 +33,7 @@
     <string name="grant_shizuku">授权</string>
 
     <!-- 主操作 -->
-    <string name="action_root">仅 SU Shell</string>
+    <string name="action_root">仅获取 Root Shell</string>
     <string name="action_ksu">一键提权 Root</string>
     <string name="action_ksu_hint">一键提权并尝试加载 KernelSU 管理组件。</string>
     <string name="action_stop">停止</string>
@@ -68,10 +75,17 @@
 
     <!-- Tab -->
     <string name="tab_home">首页</string>
+    <string name="tab_root">Root</string>
+    <string name="tab_device">设备</string>
+    <string name="tab_devices">工具</string>
     <string name="tab_log">日志</string>
 
     <!-- 日志操作 -->
     <string name="log_export">导出</string>
+    <string name="log_previous">上次日志</string>
+    <string name="log_current">当前日志</string>
+    <string name="log_previous_empty">还没有上次会话日志</string>
+    <string name="log_previous_banner">以下为上次应用会话日志（只读）</string>
     <string name="log_copy">复制</string>
     <string name="log_clear">清空</string>
     <string name="log_clear_title">清空日志</string>
@@ -83,8 +97,8 @@
     <string name="risk_hint">Root 仅本次开机有效。重启失效。失败后重启。</string>
 
     <!-- SELinux 开关 -->
-    <string name="action_selinux">SELinux 宽容</string>
-    <string name="action_selinux_on">SELinux 宽容 · 点此还原</string>
+    <string name="action_selinux">SELinux改宽容模式</string>
+    <string name="action_selinux_on">SELinux宽容模式 · 点此还原</string>
     <string name="action_selinux_hint">违例仅记录，不拦截。本次开机有效。</string>
     <string name="action_selinux_needroot">需先获取 Root。</string>
 </resources>

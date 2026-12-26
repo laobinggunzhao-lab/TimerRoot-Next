@@ -7,6 +7,7 @@ import java.io.RandomAccessFile
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.Locale
 import java.util.function.Consumer
 import kotlin.math.min
@@ -15,9 +16,10 @@ import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 /**
  * 从 OTA 链接里只把 boot 分区拉下来，产出可以直接喂给 [Deriver] 的 boot.img。
  *
- * 支持两种链接：
+ * 支持多种链接：
  *   - 直接指向 payload.bin（AB OTA 里那个文件）
  *   - 指向完整 OTA zip（payload.bin 以 Stored 方式放在里面）
+ *   - 指向 gzip/tar fastboot ROM（TGZ），通过 Range 流式提取 images/boot.img
  *
  * 全程只用 HTTP Range：先把 24 字节 header 和 manifest 读下来，算出 boot 在
  * data blob 里的偏移，然后只下载 boot 的那几个 block（通常几十 MB），
@@ -29,6 +31,9 @@ import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
  *   - REPLACE_BZ 用 commons-compress 解（app/libs 里那个 jar，1.1 MB）
  */
 object OtaBoot {
+
+    /** The app uses a single cache output path; never let parallel imports race on it. */
+    private val fetchInProgress = AtomicBoolean(false)
 
     private const val END_BYTES_SIZE = 65536
     private const val LOCAL_HEADER_PROBE_SIZE = 256
@@ -44,7 +49,16 @@ object OtaBoot {
      */
     @JvmStatic
     fun fetchBoot(url: String, outFile: File, log: Consumer<String>): String {
+        if (!fetchInProgress.compareAndSet(false, true)) {
+            return "ERR: 另一个 OTA 导入仍在进行，请等待完成后重试"
+        }
         return try {
+          try {
+            val inputName = url.substringBefore('#').substringBefore('?')
+                .substringAfterLast('/').lowercase(Locale.ROOT)
+            if (inputName.endsWith(".trz")) {
+                return "ERR: 检测到 TRZ 格式，暂不支持直接导入；请先用其他方式提取 boot.img，再选择本地 boot.img 导入"
+            }
             val reader = HttpRangeReader()
             val fileLength = reader.fileLength(url)
                 ?: return "ERR: 连不上目标地址，或服务器不支持 Range（拿不到文件长度）"
@@ -52,6 +66,17 @@ object OtaBoot {
                 return "ERR: 远端文件长度为 0"
             }
             log.accept("远端文件 " + formatSize(fileLength) + "，正在定位 payload…")
+
+            val signature = reader.read(url, 0L, 4)
+            if (signature != null && signature.size >= 2
+                && signature[0] == 0x1f.toByte() && signature[1] == 0x8b.toByte()
+            ) {
+                log.accept("检测到 gzip/tar Fastboot 包；gzip 为顺序流，将从包头按 Range 扫描，可能读取大部分或全部包体；命中 images/boot.img 后仅提取该镜像")
+                val imageBytes = TgzBootExtractor.extract(reader, url, fileLength, outFile, log)
+                if (imageBytes <= 0L) return "ERR: TGZ 中 boot.img 为空"
+                log.accept("boot.img 已从 TGZ 增量提取：" + formatSize(outFile.length()))
+                return ""
+            }
 
             val payloadStart = locatePayloadStart(reader, url, fileLength, log)
             val headerBytes = reader.read(url, payloadStart, PayloadBinUtils.HEADER_SIZE)
@@ -186,8 +211,11 @@ object OtaBoot {
             }
             log.accept("boot.img 已就位：" + formatSize(outFile.length()))
             ""
-        } catch (e: Throwable) {
+          } catch (e: Throwable) {
             "ERR: " + (e.message ?: e.toString())
+          }
+        } finally {
+            fetchInProgress.set(false)
         }
     }
 

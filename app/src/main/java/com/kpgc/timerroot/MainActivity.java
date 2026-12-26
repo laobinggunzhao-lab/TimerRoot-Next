@@ -27,6 +27,7 @@ import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Log;
 import android.util.TypedValue;
+import android.annotation.SuppressLint;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -37,10 +38,12 @@ import android.widget.FrameLayout;
 import android.widget.ListView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.Button;
 import android.widget.ScrollView;
 import android.widget.Toast;
 import android.widget.TextView;
 import android.widget.ImageView;
+import androidx.annotation.AnyThread;
 
 import java.io.File;
 import java.util.regex.Pattern;
@@ -87,6 +90,16 @@ public class MainActivity extends Activity {
     private static final String PREF_FIRST_SETUP_MANAGER_SELECTED = "first_setup_manager_selected";
     private static final String PREF_FIRST_SETUP_MANAGER = "first_setup_manager";
     private static final String PREF_FIRST_SETUP_CONFIG_PAGE = "first_setup_config_page";
+    private static final String PREF_THEME_ACCENT = "ui_theme_accent";
+    private static final String[] THEME_COLOR_NAMES = {
+            "壁纸动态（默认）", "浅蓝", "蓝色", "青色", "浅绿", "绿色",
+            "深绿", "橙色", "紫色", "红色", "深红", "黄色"
+    };
+    private static final int[] THEME_COLOR_VALUES = {
+            0xFF5F6368, 0xFF4B86F0, 0xFF4285F4, 0xFF24C1E0,
+            0xFF34A853, 0xFF22A667, 0xFF0F9D58, 0xFFFD7541,
+            0xFFA142F4, 0xFFEA4335, 0xFFDB4437, 0xFFF4B400
+    };
     public static final String ACTION_ADB_CONNECTED =
             "com.kpgc.timerroot.action.ADB_CONNECTED";
     public static final String ACTION_ADB_PAIRED =
@@ -96,6 +109,7 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private static final DateTimeFormatter LOG_CLOCK =
             DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US);
+    private static boolean sessionLogInitialized;
 
     private IUserService service;
     private boolean bound;
@@ -126,6 +140,7 @@ public class MainActivity extends Activity {
     private volatile boolean firstSetupOperationActive;
     private boolean notificationSettingsOpenedThisRun;
     private boolean sponsorShownThisLaunch;
+    private boolean sponsorDialogCompletedThisLaunch;
     private boolean sponsorDialogShowing;
     private boolean installPermissionPromptedThisLaunch;
     private boolean updateInstallInProgress;
@@ -135,6 +150,7 @@ public class MainActivity extends Activity {
     private AlertDialog managerApplyDialog;
     private FrameLayout firstSetupOverlay;
     private TextView firstSetupTitle;
+    private TextView firstSetupThemeButton;
     private TextView firstSetupMessage;
     private TextView firstSetupStatus;
     private LinearLayout firstSetupActions;
@@ -254,6 +270,7 @@ public class MainActivity extends Activity {
 
     // ---- 设备详情卡 (D) ----
     private LinearLayout detailBody;
+    private View detailHeader;
     private TextView detailChevron;
     private TextView detailModel;
     private TextView detailKernel;
@@ -269,16 +286,27 @@ public class MainActivity extends Activity {
 
     // ---- 日志 (Log 页) ----
     private TextView logText;
+    private boolean showingPreviousLog;
+    private TextView previousLogButton;
     private LinearLayout homePage;
+    private LinearLayout rootPage;
+    private LinearLayout devicesPage;
     private android.widget.ImageView backgroundImage;
-    private int wallpaperIndex;
+    private Object novaThemeStoreSession;
     private LinearLayout logPage;
     private TextView tabHome;
+    private TextView tabRoot;
+    private TextView tabDevices;
     private TextView tabLog;
+    private View navSelectionIndicator;
+    private FrameLayout navBarContainer;
+    private int selectedTabIndex;
+    private android.window.OnBackInvokedCallback novaBackCallback;
     private ScrollView logScroll;
     private boolean autoScroll = true;
     private final Object uiLogLock = new Object();
     private final StringBuilder pendingUiLog = new StringBuilder();
+    private final StringBuilder uiLogSnapshot = new StringBuilder();
     private boolean uiLogFlushQueued;
     private final ExecutorService logcatWriter = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "TimerRoot-Logcat");
@@ -286,6 +314,7 @@ public class MainActivity extends Activity {
         return t;
     });
     private static final int MAX_VISIBLE_LOG_CHARS = 512 * 1024;
+    private static final long MAX_APP_LOG_FILE_BYTES = 16L * 1024 * 1024;
     private TextView backToBottomBtn;
     private FrameLayout logContainer;
 
@@ -328,6 +357,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Log.i(TAG, "onCreate");
+        archivePreviousLogSession();
 
         android.content.SharedPreferences prefs = getSharedPreferences("timer", MODE_PRIVATE);
         firstSetupPending = !prefs.getBoolean(PREF_FIRST_SETUP_COMPLETE, false);
@@ -336,9 +366,12 @@ public class MainActivity extends Activity {
         firstSetupManagerSelected = prefs.getBoolean(PREF_FIRST_SETUP_MANAGER_SELECTED, false);
         firstSetupManager = prefs.getString(PREF_FIRST_SETUP_MANAGER, "");
         firstSetupConfigPage = prefs.getBoolean(PREF_FIRST_SETUP_CONFIG_PAGE, false);
-        sponsorShownThisLaunch = savedInstanceState != null
-                && savedInstanceState.getBoolean("sponsor_shown_this_launch", false);
-        if (firstSetupPending) {
+        sponsorDialogCompletedThisLaunch = savedInstanceState != null
+                && savedInstanceState.getBoolean("sponsor_completed_this_launch", false);
+        // Activity 重建时 AlertDialog 不会自动恢复。仅在用户点“进入应用”后
+        // 才把本次启动记为完成，否则旋转/系统回收后应重新显示弹窗。
+        sponsorShownThisLaunch = sponsorDialogCompletedThisLaunch;
+        if (firstSetupPending || !hasNotificationAccess()) {
             // 首次向导只允许无线调试；完成后才恢复普通连接方式选择。
             prefs.edit().putString(PREF_LINK, "adb").apply();
         }
@@ -353,32 +386,59 @@ public class MainActivity extends Activity {
         loadColors();
 
         final FrameLayout root = new FrameLayout(this);
-        // 背景：风景照（居中裁剪铺满），玻璃卡片叠在其上
+        root.setBackgroundColor(colorBg);
+        // Display the complete wallpaper; the themed surfaces above it provide text contrast.
         backgroundImage = new android.widget.ImageView(this);
         backgroundImage.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
         backgroundImage.setImageResource(R.drawable.bg_landscape);
+        // Leave image luminance untouched; cards control their own translucency.
+        backgroundImage.setAlpha(1.0f);
+        applyNovaBackgroundEffects(backgroundImage);
+        String savedThemeBackground = getSharedPreferences("timerroot", MODE_PRIVATE)
+                .getString("nova_theme_background", "");
+        if (!savedThemeBackground.isEmpty()) {
+            File savedBackground = new File(savedThemeBackground);
+            if (savedBackground.isFile()) backgroundImage.setImageURI(Uri.fromFile(savedBackground));
+        }
         backgroundImage.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         root.addView(backgroundImage, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
-            v.setPadding(0, insets.getSystemWindowInsetTop(), 0,
-                    insets.getSystemWindowInsetBottom());
-            return insets;
-        });
+        int scrimPercent = activeThemeVariant(novaThemeJson()).optInt("customBackgroundScrimPercent", 0);
+        if (scrimPercent > 0) {
+            View scrim = new View(this);
+            scrim.setBackgroundColor(0xFF000000);
+            scrim.setAlpha(Math.max(0, Math.min(100, scrimPercent)) / 100f);
+            root.addView(scrim, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        // 让首次向导的暗色背景铺满 Activity 内容区；系统栏 inset 由页面自身布局处理，
+        // 不再把整个 root 再缩进一层。
+        root.setOnApplyWindowInsetsListener((v, insets) -> insets);
 
-        homePage = buildHome();
+        homePage = buildRootPage();
+        rootPage = buildDevicesPage();
+        devicesPage = buildToolsPage();
         logPage = buildLog();
-        logPage.setVisibility(View.GONE);
 
         FrameLayout.LayoutParams fill = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        fill.bottomMargin = dp(58);
+        fill.bottomMargin = dp(64);
         root.addView(homePage, fill);
+        root.addView(rootPage, fill);
+        root.addView(devicesPage, fill);
         root.addView(logPage, fill);
-
-        LinearLayout bottom = buildBottomBar();
+        FrameLayout bottom = buildBottomBar();
+        org.json.JSONObject importedUi = novaThemeJson();
+        boolean floatingBar = importedUi.optBoolean("enableFloatingBottomBar", true);
         FrameLayout.LayoutParams barParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(58), Gravity.BOTTOM);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(64), Gravity.BOTTOM);
+        if (floatingBar) {
+            barParams.setMargins(dp(16), 0, dp(16), dp(12));
+            bottom.setBackground(themedGlassBackground(true));
+        } else {
+            bottom.setBackground(themedGlassBackground(false));
+            bottom.setElevation(0f);
+        }
         root.addView(bottom, barParams);
 
         firstSetupOverlay = buildFirstSetupOverlay();
@@ -386,6 +446,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
+        installNovaPredictiveBack();
         updateFirstSetupOverlay();
         showTab(0);
         refreshDetails();
@@ -407,7 +468,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onSaveInstanceState(Bundle outState) {
-        outState.putBoolean("sponsor_shown_this_launch", sponsorShownThisLaunch);
+        outState.putBoolean("sponsor_completed_this_launch", sponsorDialogCompletedThisLaunch);
         super.onSaveInstanceState(outState);
     }
 
@@ -421,19 +482,35 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
-        scroll.setPadding(dp(20), dp(24), dp(20), dp(24));
+        // 向导作为全屏步骤页铺满可用内容区，卡片和按钮留白由 panel 自身控制。
+        scroll.setPadding(0, 0, 0, 0);
         LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(20), dp(22), dp(20), dp(18));
-        panel.setBackgroundResource(R.drawable.bg_glass_card);
+        panel.setBackground(themedGlassBackground(false));
+        applyFrostedBackdrop(panel, false);
 
         firstSetupTitle = new TextView(this);
-        firstSetupTitle.setTextColor(colorTextPrimary);
+        firstSetupTitle.setTextColor(colorTextSecondary);
         firstSetupTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23);
         firstSetupTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         panel.addView(firstSetupTitle);
+
+        firstSetupThemeButton = new TextView(this);
+        firstSetupThemeButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        firstSetupThemeButton.setGravity(Gravity.CENTER_VERTICAL);
+        firstSetupThemeButton.setPadding(dp(12), dp(8), dp(12), dp(8));
+        firstSetupThemeButton.setMinimumHeight(dp(48));
+        firstSetupThemeButton.setBackground(themedPillSelector());
+        firstSetupThemeButton.setOnClickListener(v -> showThemeColorPicker());
+        LinearLayout.LayoutParams themeParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        themeParams.topMargin = dp(12);
+        themeParams.bottomMargin = dp(2);
+        panel.addView(firstSetupThemeButton, themeParams);
+        refreshFirstSetupThemeButton();
 
         firstSetupMessage = new TextView(this);
         firstSetupMessage.setTextColor(colorTextSecondary);
@@ -512,14 +589,14 @@ public class MainActivity extends Activity {
     private TextView firstSetupButton(String text, boolean primary, View.OnClickListener click) {
         TextView button = new TextView(this);
         button.setText(text);
-        button.setTextColor(primary ? colorBg : colorTextPrimary);
+        button.setTextColor(primary ? android.graphics.Color.WHITE : colorTextSecondary);
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         button.setGravity(Gravity.CENTER);
         button.setPadding(dp(14), dp(13), dp(14), dp(13));
         button.setMinimumHeight(dp(48));
-        button.setBackgroundResource(primary
-                ? R.drawable.bg_primary_btn_selector : R.drawable.bg_glass_pill_selector);
+        if (primary) button.setBackground(themedPrimaryButtonBackground());
+        else button.setBackgroundResource(R.drawable.bg_sponsor_action_btn_selector);
         button.setOnClickListener(click);
         return button;
     }
@@ -538,6 +615,7 @@ public class MainActivity extends Activity {
         }
         if (!hasNotificationAccess()) {
             firstSetupOverlay.setVisibility(View.VISIBLE);
+            applyFirstSetupVisibility();
             firstSetupActions.removeAllViews();
             firstSetupTitle.setText("先开启通知权限");
             firstSetupMessage.setText("TimerRoot 需要通知权限来显示无线调试配对通知和输入配对码。" +
@@ -551,9 +629,11 @@ public class MainActivity extends Activity {
         }
         if (!firstSetupPending) {
             firstSetupOverlay.setVisibility(View.GONE);
+            applyFirstSetupVisibility();
             return;
         }
         firstSetupOverlay.setVisibility(View.VISIBLE);
+        applyFirstSetupVisibility();
         firstSetupActions.removeAllViews();
         firstSetupProgressBar.setVisibility(firstSetupConnected ? View.VISIBLE : View.GONE);
         firstSetupLogScroll.setVisibility(firstSetupConnected ? View.VISIBLE : View.GONE);
@@ -630,10 +710,19 @@ public class MainActivity extends Activity {
             if (firstSetupOperationActive) {
                 for (int i = 0; i < firstSetupActions.getChildCount(); i++) {
                     firstSetupActions.getChildAt(i).setEnabled(false);
-                    firstSetupActions.getChildAt(i).setAlpha(0.45f);
                 }
             }
         }
+    }
+
+    /** 首次向导独占屏幕，避免底栏盖住向导操作，并隐藏未完成初始化的主界面。 */
+    private void applyFirstSetupVisibility() {
+        boolean mainVisible = !firstSetupPending && hasNotificationAccess();
+        if (homePage != null) homePage.setVisibility(mainVisible && selectedTabIndex == 0 ? View.VISIBLE : View.GONE);
+        if (rootPage != null) rootPage.setVisibility(mainVisible && selectedTabIndex == 1 ? View.VISIBLE : View.GONE);
+        if (devicesPage != null) devicesPage.setVisibility(mainVisible && selectedTabIndex == 2 ? View.VISIBLE : View.GONE);
+        if (logPage != null) logPage.setVisibility(mainVisible && selectedTabIndex == 3 ? View.VISIBLE : View.GONE);
+        if (navBarContainer != null) navBarContainer.setVisibility(mainVisible ? View.VISIBLE : View.GONE);
     }
 
     private boolean hasNotificationAccess() {
@@ -872,13 +961,16 @@ public class MainActivity extends Activity {
     }
 
     private void loadColors() {
-        colorBg = getResources().getColor(R.color.bg);
-        colorTextPrimary = getResources().getColor(R.color.text_primary);
-        colorTextSecondary = getResources().getColor(R.color.text_secondary);
-        colorTextWeak = getResources().getColor(R.color.text_weak);
-        colorGreen = getResources().getColor(R.color.state_green);
-        colorRed = getResources().getColor(R.color.state_red);
-        colorAmber = getResources().getColor(R.color.state_amber);
+        boolean dark = themeIsDark(novaThemeJson());
+        colorBg = themeToken("surface", getResources().getColor(R.color.bg));
+        colorTextPrimary = themeToken("textPrimary", dark ? 0xFFF1F2F5 : 0xFF191A20);
+        colorTextSecondary = themeToken("textSecondary", dark ? 0xFFD0D2D8 : 0xFF454650);
+        colorTextWeak = themeToken("textDisabled", dark ? 0xFFA7AAB3 : 0xFF62646E);
+        colorGreen = dark ? 0xFF83E6B8 : 0xFF006B4B;
+        colorRed = dark ? 0xFFFF929B : 0xFFAE2638;
+        colorAmber = dark ? 0xFFFFD166 : 0xFF7A4A00;
+        // Keep status, navigation and action colors on the same app accent; imported themes
+        // supply the wallpaper, not a competing button/status color.
     }
 
     /** 反射调用 Window#setBackgroundBlurEnabled / setBackgroundBlurRadius（隐藏 API）。 */
@@ -894,122 +986,361 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void applyNovaBackgroundEffects(android.widget.ImageView image) {
+        org.json.JSONObject settings = novaThemeJson();
+        int blurPercent = activeThemeVariant(settings).optInt("customBackgroundBlurPercent", 0);
+        boolean blurEnabled = settings.optBoolean("enableBlur", true);
+        if (android.os.Build.VERSION.SDK_INT >= 31 && blurEnabled && blurPercent > 0) {
+            float radius = Math.max(1f, Math.min(32f, blurPercent * 0.32f));
+            image.setRenderEffect(android.graphics.RenderEffect.createBlurEffect(radius, radius,
+                    android.graphics.Shader.TileMode.CLAMP));
+        }
+    }
+
     // ------------------------------------------------------------------ UI
 
-    private LinearLayout buildHome() {
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+    private final class PageScaffold {
+        final LinearLayout page;
+        final LinearLayout body;
+        PageScaffold(String title, String subtitle) {
+            page = new LinearLayout(MainActivity.this);
+            page.setOrientation(LinearLayout.VERTICAL);
+            ScrollView scroll = new ScrollView(MainActivity.this);
+            scroll.setVerticalScrollBarEnabled(false);
+            body = new LinearLayout(MainActivity.this);
+            body.setOrientation(LinearLayout.VERTICAL);
+            body.setPadding(dp(20), dp(14), dp(20), dp(28));
+            LinearLayout titleHeader = new LinearLayout(MainActivity.this);
+            titleHeader.setOrientation(LinearLayout.VERTICAL);
+            titleHeader.setPadding(dp(16), dp(13), dp(16), dp(14));
+            titleHeader.setBackground(themedGlassBackground(false));
+            applyFrostedBackdrop(titleHeader, false);
+            TextView brand = new TextView(MainActivity.this);
+            brand.setText("TimerRoot-Next");
+            brand.setTextColor(0xFFFF3B30);
+            brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            brand.setLetterSpacing(0.035f);
+            LinearLayout.LayoutParams brandParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            brandParams.bottomMargin = dp(4);
+            titleHeader.addView(brand, brandParams);
+            TextView heading = new TextView(MainActivity.this);
+            String customTitle = novaThemeJson().optString("customHomeTitle", "").trim();
+            heading.setText(title.equals("主页") && !customTitle.isEmpty() ? customTitle : title);
+            heading.setTextColor(themeToken("textPrimary", 0xFFF7F8FC));
+            heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+            heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (subtitle != null && !subtitle.isEmpty()) {
+                TextView hint = new TextView(MainActivity.this);
+                hint.setText(subtitle);
+                hint.setTextColor(colorTextSecondary);
+                hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                LinearLayout.LayoutParams hintParams = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                hintParams.topMargin = dp(2);
+                titleHeader.addView(heading, headingParams);
+                titleHeader.addView(hint, hintParams);
+            } else {
+                titleHeader.addView(heading, headingParams);
+            }
+            body.addView(titleHeader, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            body.addView(spacer(12));
+            scroll.addView(body);
+            page.addView(scroll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+    }
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.setVerticalScrollBarEnabled(false);
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(20), dp(12), dp(20), dp(20));
-        scroll.addView(body);
-        page.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    private void showThemeMenu() {
+        new AlertDialog.Builder(this)
+                .setTitle("主题和壁纸")
+                .setItems(new String[]{"主题颜色", "打开主题商店", "导入主题包", "恢复默认壁纸"},
+                        (dialog, which) -> {
+                            if (which == 0) showThemeColorPicker();
+                            else if (which == 1) openNovaThemeStore();
+                            else if (which == 2) pickNovaThemePackage();
+                            else {
+                                getSharedPreferences("timerroot", MODE_PRIVATE).edit()
+                                        .remove("nova_theme_background").apply();
+                                backgroundImage.setImageResource(R.drawable.bg_landscape);
+                            }
+                        }).show();
+    }
 
-        // 夜景控制台头部：品牌、壁纸轮换与清晰的主标题层级
-        LinearLayout masthead = new LinearLayout(this);
-        masthead.setOrientation(LinearLayout.HORIZONTAL);
-        masthead.setGravity(Gravity.CENTER_VERTICAL);
-        TextView brand = new TextView(this);
-        brand.setText("✦  TIMERROOT  /  CONTROL CENTER");
-        brand.setTextColor(0xFFB8F4D5);
-        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        brand.setLetterSpacing(0.08f);
-        masthead.addView(brand, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView wallpaper = new TextView(this);
-        wallpaper.setText("壁纸  ↗");
-        wallpaper.setTextColor(0xFFE1EAE8);
-        wallpaper.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        wallpaper.setGravity(Gravity.CENTER);
-        wallpaper.setPadding(dp(13), dp(9), dp(13), dp(9));
-        wallpaper.setBackgroundResource(R.drawable.bg_glass_pill);
-        wallpaper.setContentDescription("切换背景图片");
-        wallpaper.setOnClickListener(v -> {
-            int[] wallpapers = {R.drawable.bg_landscape, R.drawable.bg_landscape_dawn,
-                    R.drawable.bg_landscape_mountain};
-            wallpaperIndex = (wallpaperIndex + 1) % wallpapers.length;
-            backgroundImage.setImageResource(wallpapers[wallpaperIndex]);
+    private int selectedThemeColorIndex() {
+        int index = getSharedPreferences("timerroot", MODE_PRIVATE)
+                .getInt(PREF_THEME_ACCENT, 0);
+        return index < 0 || index >= THEME_COLOR_VALUES.length ? 0 : index;
+    }
+
+    private org.json.JSONObject novaThemeJson() {
+        try {
+            String raw = getSharedPreferences("timerroot", MODE_PRIVATE)
+                    .getString("nova_theme_settings_json", "{}");
+            return new org.json.JSONObject(raw);
+        } catch (Throwable ignored) { return new org.json.JSONObject(); }
+    }
+
+    private boolean themeIsDark(org.json.JSONObject data) {
+        int mode = data.optInt("themeMode", 0);
+        if (mode == 2 || mode == 5 || mode == 6) return true;
+        if (mode == 1 || mode == 4) return false;
+        return (getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private org.json.JSONObject activeThemeVariant(org.json.JSONObject data) {
+        org.json.JSONObject variant = data.optJSONObject(themeIsDark(data) ? "dark" : "light");
+        return variant == null ? data : variant;
+    }
+
+    private int blendColor(int base, int tint, float amount) {
+        amount = Math.max(0f, Math.min(1f, amount));
+        return android.graphics.Color.rgb(
+                Math.round(android.graphics.Color.red(base) * (1f - amount)
+                        + android.graphics.Color.red(tint) * amount),
+                Math.round(android.graphics.Color.green(base) * (1f - amount)
+                        + android.graphics.Color.green(tint) * amount),
+                Math.round(android.graphics.Color.blue(base) * (1f - amount)
+                        + android.graphics.Color.blue(tint) * amount));
+    }
+
+    private int generatedThemeSurface(boolean card) {
+        org.json.JSONObject settings = novaThemeJson();
+        boolean dark = themeIsDark(settings);
+        int seed = settings.optInt("keyColor", getSharedPreferences("timerroot", MODE_PRIVATE)
+                .getInt("nova_theme_key_color", 0xFF3482FF));
+        int neutral = dark ? (card ? 0xFF171923 : 0xFF101117) : (card ? 0xFFFFFBFF : 0xFFF5F4F8);
+        return blendColor(neutral, seed, dark ? (card ? 0.22f : 0.14f) : (card ? 0.055f : 0.025f));
+    }
+
+    private int themeToken(String name, int fallback) {
+        try {
+            org.json.JSONObject data = novaThemeJson();
+            org.json.JSONObject appearance = data.optJSONObject("appearance");
+            org.json.JSONObject colors = appearance == null ? null : appearance.optJSONObject("colors");
+            if (colors != null) {
+                org.json.JSONObject mode = colors.optJSONObject((getResources().getConfiguration().uiMode
+                        & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                        == android.content.res.Configuration.UI_MODE_NIGHT_YES ? "dark" : "light");
+                String value = mode == null ? null : mode.optString(name, null);
+                if (value == null && colors.optJSONObject("shared") != null)
+                    value = colors.optJSONObject("shared").optString(name, null);
+                if (value != null && value.matches("#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})"))
+                    return android.graphics.Color.parseColor(value);
+            }
+            org.json.JSONObject variant = activeThemeVariant(data);
+            if (variant.has(name)) return variant.optInt(name, fallback);
+            if ("surface".equals(name) || "background".equals(name)) return generatedThemeSurface(false);
+            if ("card".equals(name)) return generatedThemeSurface(true);
+            if ("outline".equals(name)) return blendColor(0x30FFFFFF, themeAccentColor(), 0.35f);
+        } catch (Throwable ignored) { }
+        return fallback;
+    }
+
+    private int themeAccentColor() {
+        int index = selectedThemeColorIndex();
+        if (index != 0) return THEME_COLOR_VALUES[index];
+        android.content.SharedPreferences prefs = getSharedPreferences("timerroot", MODE_PRIVATE);
+        if (!prefs.getString("nova_theme_name", "").isEmpty())
+            return themeToken("accent", prefs.getInt("nova_theme_key_color", 0xFF3482FF));
+        return 0xFF3482FF;
+    }
+
+    private android.graphics.drawable.Drawable themedGlassBackground(boolean pill) {
+        int fallback = pill ? 0xA61B1D23 : 0xB8202228;
+        org.json.JSONObject settings = novaThemeJson();
+        org.json.JSONObject variant = activeThemeVariant(settings);
+        boolean glass = settings.optBoolean("enableGlass", true);
+        int color = themeToken("card", generatedThemeSurface(true));
+        int alphaPercent = glass ? variant.optInt("cardBackgroundAlphaPercent", 72) : 100;
+        alphaPercent = Math.max(0, Math.min(100, alphaPercent));
+        color = (color & 0x00FFFFFF) | (Math.round(android.graphics.Color.alpha(color)
+                * alphaPercent / 100f) << 24);
+        GradientDrawable base = new GradientDrawable();
+        base.setColor(color);
+        base.setCornerRadius(dp(pill ? 999 : 20));
+        base.setStroke(dp(1), themeToken("outline", 0x44FFFFFF));
+        GradientDrawable reflection = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x30FFFFFF, 0x0AFFFFFF, 0x00000000});
+        reflection.setCornerRadius(dp(pill ? 999 : 20));
+        GradientDrawable rim = new GradientDrawable();
+        rim.setColor(android.graphics.Color.TRANSPARENT);
+        rim.setCornerRadius(dp(pill ? 999 : 20));
+        rim.setStroke(dp(1), 0x44FFFFFF);
+        return new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{base, reflection, rim});
+    }
+
+    /** 为关键表面采样其位置下方的壁纸并低分辨率回绘，形成跨 Android 版本的磨砂玻璃底。 */
+    private void applyFrostedBackdrop(View target, boolean pill) {
+        if (target == null || backgroundImage == null) return;
+        target.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View view, int left, int top, int right, int bottom,
+                    int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                if (right <= left || bottom <= top || backgroundImage.getWidth() <= 0
+                        || backgroundImage.getHeight() <= 0) return;
+                int[] surface = new int[2];
+                int[] image = new int[2];
+                target.getLocationOnScreen(surface);
+                backgroundImage.getLocationOnScreen(image);
+                int width = right - left;
+                int height = bottom - top;
+                int sampleWidth = Math.max(1, width / 14);
+                int sampleHeight = Math.max(1, height / 14);
+                android.graphics.Bitmap sample = android.graphics.Bitmap.createBitmap(sampleWidth,
+                        sampleHeight, android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Canvas canvas = new android.graphics.Canvas(sample);
+                canvas.scale(sampleWidth / (float) width, sampleHeight / (float) height);
+                canvas.translate(image[0] - surface[0], image[1] - surface[1]);
+                backgroundImage.draw(canvas);
+                android.graphics.drawable.BitmapDrawable frost = new android.graphics.drawable.BitmapDrawable(
+                        getResources(), sample);
+                frost.setGravity(Gravity.FILL);
+                android.graphics.drawable.LayerDrawable glass = new android.graphics.drawable.LayerDrawable(
+                        new android.graphics.drawable.Drawable[]{frost, themedGlassBackground(pill)});
+                target.setBackground(glass);
+                if (Build.VERSION.SDK_INT >= 21) {
+                    target.setOutlineProvider(android.view.ViewOutlineProvider.BACKGROUND);
+                    target.setClipToOutline(true);
+                }
+                target.removeOnLayoutChangeListener(this);
+            }
         });
-        masthead.addView(wallpaper);
-        body.addView(masthead);
-        body.addView(spacer(30));
+    }
 
-        TextView eyebrow = new TextView(this);
-        eyebrow.setText("ROOT ACCESS · DEVICE SESSION");
-        eyebrow.setTextColor(0xFF9BD7B8);
-        eyebrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        eyebrow.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        eyebrow.setLetterSpacing(0.12f);
-        body.addView(eyebrow);
-        TextView title = new TextView(this);
-        title.setText("设备控制台");
-        title.setTextColor(0xFFFFFFFF);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
-        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        title.setLetterSpacing(-0.025f);
-        title.setShadowLayer(dp(12), 0, dp(3), 0x99000000);
-        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        titleParams.topMargin = dp(5);
-        body.addView(title, titleParams);
-        TextView subtitle = new TextView(this);
-        subtitle.setText("ROOT, made clear.");
-        subtitle.setTextColor(0xFFD3DFDB);
-        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        subtitle.setLetterSpacing(0.035f);
-        body.addView(subtitle);
-        body.addView(spacer(20));
+    private android.graphics.drawable.Drawable themedPillSelector() {
+        android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_pressed}, roundedFill(themeAccentColor()));
+        states.addState(new int[]{}, themedGlassBackground(true));
+        return states;
+    }
 
-        // ---- A 状态总览卡（置顶不折叠） ----
-        body.addView(buildStatusCard());
-        body.addView(spacer(12));
+    private int themePressedColor() {
+        int color = themeAccentColor();
+        return android.graphics.Color.rgb(
+                Math.round(android.graphics.Color.red(color) * 0.78f),
+                Math.round(android.graphics.Color.green(color) * 0.78f),
+                Math.round(android.graphics.Color.blue(color) * 0.78f));
+    }
 
-        // ---- B 引导/依赖卡 ----
-        guideCard = buildGuideCard();
-        body.addView(guideCard);
-        body.addView(spacer(12));
+    private android.graphics.drawable.Drawable themedPrimaryButtonBackground() {
+        android.graphics.drawable.StateListDrawable states =
+                new android.graphics.drawable.StateListDrawable();
+        states.addState(new int[]{-android.R.attr.state_enabled}, roundedFill(0xFFB5AAA0));
+        states.addState(new int[]{android.R.attr.state_pressed}, roundedFill(themePressedColor()));
+        states.addState(new int[]{}, roundedFill(themeButtonColor()));
+        return states;
+    }
 
-        // Root progress stays in the page flow directly below the guide steps.
+    private int themeButtonColor() {
+        int color = themeAccentColor();
+        return android.graphics.Color.rgb(
+                Math.round(android.graphics.Color.red(color) * 0.62f),
+                Math.round(android.graphics.Color.green(color) * 0.62f),
+                Math.round(android.graphics.Color.blue(color) * 0.62f));
+    }
+
+    private GradientDrawable roundedFill(int color) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(dp(16));
+        return shape;
+    }
+
+    private void refreshFirstSetupThemeButton() {
+        if (firstSetupThemeButton == null) return;
+        int index = selectedThemeColorIndex();
+        firstSetupThemeButton.setText("主题颜色：" + THEME_COLOR_NAMES[index] + "（点此更改）");
+        firstSetupThemeButton.setTextColor(colorTextSecondary);
+        GradientDrawable swatch = new GradientDrawable();
+        swatch.setShape(GradientDrawable.OVAL);
+        swatch.setColor(themeAccentColor());
+        swatch.setSize(dp(14), dp(14));
+        firstSetupThemeButton.setCompoundDrawablePadding(dp(9));
+        firstSetupThemeButton.setCompoundDrawablesWithIntrinsicBounds(swatch, null, null, null);
+    }
+
+    private void showThemeColorPicker() {
+        final int[] selection = {selectedThemeColorIndex()};
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("主题颜色")
+                .setSingleChoiceItems(THEME_COLOR_NAMES, selection[0],
+                        (d, which) -> selection[0] = which)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("应用", null)
+                .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    getSharedPreferences("timerroot", MODE_PRIVATE).edit()
+                            .putInt(PREF_THEME_ACCENT, selection[0]).apply();
+                    dialog.dismiss();
+                    recreate();
+                }));
+        dialog.show();
+    }
+
+    private LinearLayout buildRootPage() {
+        PageScaffold scaffold = new PageScaffold("Root", "");
+        TextView theme = new TextView(this);
+        theme.setText("主题与壁纸");
+        theme.setTextColor(colorTextSecondary);
+        theme.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        theme.setGravity(Gravity.CENTER);
+        theme.setPadding(dp(12), dp(6), dp(12), dp(6));
+        theme.setMinimumHeight(dp(44));
+        theme.setBackground(themedPillSelector());
+        theme.setOnClickListener(v -> showThemeMenu());
+        LinearLayout.LayoutParams themeParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        themeParams.gravity = Gravity.END;
+        themeParams.bottomMargin = dp(8);
+        scaffold.body.addView(theme, themeParams);
+        scaffold.body.addView(buildStatusCard());
+        scaffold.body.addView(spacer(12));
         rootProgressCard = buildRootProgressCard();
-        body.addView(rootProgressCard);
-        body.addView(spacer(12));
-
-        // ---- C 主操作区 ----
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        progressParams.bottomMargin = dp(14);
+        scaffold.body.addView(rootProgressCard, progressParams);
+        guideCard = buildGuideCard();
+        scaffold.body.addView(guideCard);
+        scaffold.body.addView(spacer(12));
         actionsCard = buildActionsCard();
-        body.addView(actionsCard);
-        body.addView(spacer(12));
+        scaffold.body.addView(actionsCard);
+        return scaffold.page;
+    }
 
-        // ---- C2 ADB 直连（仅 ADB 模式显示） ----
+    private LinearLayout buildDevicesPage() {
+        PageScaffold scaffold = new PageScaffold("设备", "连接与设备信息");
+        LinearLayout details = buildDetailsCard();
+        scaffold.body.addView(details);
+        scaffold.body.addView(spacer(12));
         adbCard = buildAdbCard();
-        body.addView(adbCard);
-        body.addView(spacer(12));
+        scaffold.body.addView(adbCard);
+        return scaffold.page;
+    }
 
-        // ---- D 设备详情卡（默认折叠） ----
-        body.addView(buildDetailsCard());
-        body.addView(spacer(12));
-
-        // ---- E 工具区 ----
-        body.addView(buildToolsCard());
-
-        return page;
+    private LinearLayout buildToolsPage() {
+        PageScaffold scaffold = new PageScaffold("工具", "配置、诊断与日志操作");
+        scaffold.body.addView(buildToolsCard());
+        return scaffold.page;
     }
 
     private LinearLayout buildStatusCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        card.setBackgroundResource(R.drawable.bg_glass_card);
+        card.setPadding(dp(18), dp(18), dp(18), dp(18));
+        card.setBackground(themedGlassBackground(false));
 
         statusTitle = new TextView(this);
         statusTitle.setText(R.string.status_disconnected);
         statusTitle.setTextColor(colorTextPrimary);
-        statusTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        statusTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
         statusTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         statusTitle.setLineSpacing(0f, 1.3f);
         card.addView(statusTitle);
@@ -1020,17 +1351,6 @@ public class MainActivity extends Activity {
         statusSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         statusSubtitle.setLineSpacing(0f, 1.5f);
         card.addView(statusSubtitle);
-
-        TextView authorCredit = new TextView(this);
-        authorCredit.setText(R.string.about_message);
-        authorCredit.setTextColor(0xFFE53935);
-        authorCredit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        authorCredit.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        authorCredit.setLineSpacing(0f, 1.35f);
-        LinearLayout.LayoutParams authorParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        authorParams.topMargin = dp(6);
-        card.addView(authorCredit, authorParams);
 
         card.addView(spacer(8));
 
@@ -1056,7 +1376,7 @@ public class MainActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        card.setBackgroundResource(R.drawable.bg_glass_card);
+        card.setBackground(themedGlassBackground(false));
 
         TextView title = new TextView(this);
         title.setText(R.string.guide_title);
@@ -1111,7 +1431,7 @@ public class MainActivity extends Activity {
         guideBanner.setOrientation(LinearLayout.VERTICAL);
         guideBanner.setPadding(dp(12), dp(12), dp(12), dp(12));
         GradientDrawable bannerBg = new GradientDrawable();
-        bannerBg.setColor(0x1AFFB020);
+        bannerBg.setColor(0xFF242018);
         bannerBg.setCornerRadius(dp(16));
         bannerBg.setStroke(dp(1), 0x33FFB020);
         guideBanner.setBackground(bannerBg);
@@ -1127,8 +1447,9 @@ public class MainActivity extends Activity {
         guideActionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         guideActionBtn.setGravity(Gravity.CENTER);
         guideActionBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        guideActionBtn.setMinimumHeight(dp(48));
         GradientDrawable grantBg = new GradientDrawable();
-        grantBg.setColor(0x26FFB020);
+        grantBg.setColor(0xFF302819);
         grantBg.setCornerRadius(dp(999));
         guideActionBtn.setBackground(grantBg);
         guideActionBtn.setOnClickListener(v -> {
@@ -1145,11 +1466,12 @@ public class MainActivity extends Activity {
         return card;
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private LinearLayout buildRootProgressCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(16), dp(14), dp(16), dp(14));
-        card.setBackgroundResource(R.drawable.bg_glass_card);
+        card.setBackground(themedGlassBackground(false));
         card.setVisibility(View.GONE);
 
         rootProgressStage = new TextView(this);
@@ -1167,7 +1489,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         rootProgressPercentText = new TextView(this);
         rootProgressPercentText.setText("0%");
-        rootProgressPercentText.setTextColor(colorGreen);
+        rootProgressPercentText.setTextColor(0xFF004626);
         rootProgressPercentText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         rootProgressPercentText.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         stageRow.addView(rootProgressPercentText);
@@ -1188,7 +1510,7 @@ public class MainActivity extends Activity {
         card.addView(rootProgressBar, progressParams);
 
         rootProgressElapsed = new TextView(this);
-        rootProgressElapsed.setTextColor(colorTextWeak);
+        rootProgressElapsed.setTextColor(colorTextPrimary);
         rootProgressElapsed.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         rootProgressElapsed.setPadding(0, dp(5), 0, dp(8));
         card.addView(rootProgressElapsed);
@@ -1208,7 +1530,7 @@ public class MainActivity extends Activity {
             return false;
         });
         rootProgressLog = new TextView(this);
-        rootProgressLog.setTextColor(colorTextSecondary);
+        rootProgressLog.setTextColor(colorTextPrimary);
         rootProgressLog.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         rootProgressLog.setLineSpacing(0f, 1.25f);
         rootProgressLog.setMinHeight(dp(48));
@@ -1222,8 +1544,16 @@ public class MainActivity extends Activity {
     private LinearLayout buildActionsCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        card.setBackgroundResource(R.drawable.bg_glass_card);
+        card.setPadding(dp(18), dp(18), dp(18), dp(18));
+        card.setBackground(themedGlassBackground(false));
+
+        TextView section = new TextView(this);
+        section.setText("提权Root");
+        section.setTextColor(colorTextPrimary);
+        section.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        section.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        card.addView(section);
+        card.addView(spacer(14));
 
         // 主路径：一次跑完 提权 + KernelSU（fake cred 那条本来就自带 rootd）
         actionOneTapBtn = actionButton(R.string.action_ksu, true, v -> {
@@ -1267,7 +1597,7 @@ public class MainActivity extends Activity {
         // 常驻风险提示
         TextView risk = new TextView(this);
         risk.setText(R.string.risk_hint);
-        risk.setTextColor(colorTextWeak);
+        risk.setTextColor(colorTextPrimary);
         risk.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         risk.setLineSpacing(0f, 1.5f);
         card.addView(risk);
@@ -1276,16 +1606,20 @@ public class MainActivity extends Activity {
     }
 
     private TextView actionButton(int textRes, boolean primary, View.OnClickListener click) {
+        return actionButton(getString(textRes), primary, click);
+    }
+
+    private TextView actionButton(String text, boolean primary, View.OnClickListener click) {
         TextView view = new TextView(this);
-        view.setText(textRes);
-        view.setTextColor(primary ? colorBg : 0xFFFFFFFF);
+        view.setText(text);
+        view.setTextColor(primary ? android.graphics.Color.WHITE : 0xFFFFFFFF);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         view.setGravity(Gravity.CENTER);
         view.setPadding(dp(16), dp(14), dp(16), dp(14));
         view.setMinimumHeight(dp(48));
-        view.setBackgroundResource(primary
-                ? R.drawable.bg_primary_btn_selector : R.drawable.bg_danger_btn);
+        if (primary) view.setBackground(themedPrimaryButtonBackground());
+        else view.setBackgroundResource(R.drawable.bg_danger_btn);
         view.setOnClickListener(click);
         return view;
     }
@@ -1299,7 +1633,7 @@ public class MainActivity extends Activity {
         view.setGravity(Gravity.CENTER);
         view.setPadding(dp(16), dp(12), dp(16), dp(12));
         view.setMinimumHeight(dp(48));
-        view.setBackgroundResource(R.drawable.bg_glass_pill_selector);
+        view.setBackground(themedPillSelector());
         view.setOnClickListener(click);
         return view;
     }
@@ -1318,7 +1652,7 @@ public class MainActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        card.setBackgroundResource(R.drawable.bg_glass_card);
+        card.setBackground(themedGlassBackground(false));
 
         TextView title = new TextView(this);
         title.setText("ADB 直连");
@@ -1402,13 +1736,15 @@ public class MainActivity extends Activity {
     private LinearLayout buildDetailsCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackgroundResource(R.drawable.bg_glass_card);
+        card.setBackground(themedGlassBackground(false));
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(dp(16), dp(14), dp(16), dp(14));
         header.setMinimumHeight(dp(48));
+        header.setFocusable(true);
+        header.setContentDescription(getString(R.string.detail_collapse));
 
         TextView title = new TextView(this);
         title.setText(R.string.detail_title);
@@ -1424,6 +1760,7 @@ public class MainActivity extends Activity {
         header.addView(detailChevron);
 
         header.setOnClickListener(v -> toggleDetails());
+        detailHeader = header;
         card.addView(header);
 
         detailBody = new LinearLayout(this);
@@ -1455,8 +1792,9 @@ public class MainActivity extends Activity {
 
         card.addView(detailBody);
 
-        // 默认折叠
-        detailBody.setVisibility(View.GONE);
+        // 设备模块默认展开，Root 操作已并入本页。
+        detailBody.setVisibility(View.VISIBLE);
+        detailChevron.setRotation(180f);
         return card;
     }
 
@@ -1464,13 +1802,19 @@ public class MainActivity extends Activity {
         boolean visible = detailBody.getVisibility() == View.VISIBLE;
         detailBody.setVisibility(visible ? View.GONE : View.VISIBLE);
         detailChevron.setRotation(visible ? 0f : 180f);
+        if (detailHeader != null) {
+            detailHeader.setContentDescription(getString(visible
+                    ? R.string.detail_expand : R.string.detail_collapse));
+            detailHeader.announceForAccessibility(getString(visible
+                    ? R.string.detail_collapsed : R.string.detail_expanded));
+        }
     }
 
     private LinearLayout buildToolsCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        card.setBackgroundResource(R.drawable.bg_glass_card);
+        card.setBackground(themedGlassBackground(false));
 
         // 配置类
         card.addView(toolGroupTitle(R.string.tool_config));
@@ -1512,7 +1856,7 @@ public class MainActivity extends Activity {
     private TextView toolGroupTitle(int textRes) {
         TextView view = new TextView(this);
         view.setText(textRes);
-        view.setTextColor(colorTextWeak);
+        view.setTextColor(colorTextPrimary);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         view.setLineSpacing(0f, 1.3f);
@@ -1523,12 +1867,12 @@ public class MainActivity extends Activity {
     private TextView toolPill(int textRes, View.OnClickListener click) {
         TextView view = new TextView(this);
         view.setText(textRes);
-        view.setTextColor(colorTextSecondary);
+        view.setTextColor(colorTextPrimary);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         view.setGravity(Gravity.CENTER);
         view.setPadding(dp(8), dp(12), dp(8), dp(12));
         view.setMinimumHeight(dp(48));
-        view.setBackgroundResource(R.drawable.bg_glass_pill_selector);
+        view.setBackground(themedPillSelector());
         view.setOnClickListener(click);
         return view;
     }
@@ -1548,6 +1892,9 @@ public class MainActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(12), dp(8), dp(12), dp(8));
+        header.setBackground(themedGlassBackground(false));
+        applyFrostedBackdrop(header, false);
         TextView title = new TextView(this);
         title.setText(R.string.title_log);
         title.setTextColor(colorTextPrimary);
@@ -1556,6 +1903,11 @@ public class MainActivity extends Activity {
         title.setLineSpacing(0f, 1.3f);
         header.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        previousLogButton = toolPill(R.string.log_previous, v -> {
+            if (showingPreviousLog) showCurrentLog(); else showPreviousLog();
+        });
+        header.addView(previousLogButton);
+        header.addView(spacerX(8));
         header.addView(toolPill(R.string.log_export, v -> exportLog()));
         header.addView(spacerX(8));
         header.addView(toolPill(R.string.log_copy, v -> copyLog()));
@@ -1569,7 +1921,7 @@ public class MainActivity extends Activity {
         logText = new TextView(this);
         logText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         logText.setTypeface(Typeface.MONOSPACE);
-        logText.setTextColor(colorTextSecondary);
+        logText.setTextColor(colorTextPrimary);
         logText.setTextIsSelectable(true);
         logText.setLineSpacing(0f, 1.4f);
 
@@ -1577,7 +1929,7 @@ public class MainActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(14), dp(14), dp(14), dp(14));
-        card.setBackgroundResource(R.drawable.bg_glass_log);
+        card.setBackground(themedGlassBackground(false));
         card.addView(logText);
         logScroll.addView(card);
 
@@ -1593,12 +1945,13 @@ public class MainActivity extends Activity {
         // 「回到底部」浮钮
         backToBottomBtn = new TextView(this);
         backToBottomBtn.setText(R.string.log_back_bottom);
-        backToBottomBtn.setTextColor(colorBg);
+        backToBottomBtn.setTextColor(android.graphics.Color.WHITE);
         backToBottomBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         backToBottomBtn.setGravity(Gravity.CENTER);
         backToBottomBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        backToBottomBtn.setMinimumHeight(dp(48));
         GradientDrawable fbBg = new GradientDrawable();
-        fbBg.setColor(0xCC2FD06B);
+        fbBg.setColor(0xCC526BF5);
         fbBg.setCornerRadius(dp(999));
         backToBottomBtn.setBackground(fbBg);
         backToBottomBtn.setOnClickListener(v -> scrollToBottom());
@@ -1625,6 +1978,7 @@ public class MainActivity extends Activity {
                 .setTitle(R.string.log_clear_title)
                 .setMessage(R.string.log_clear_msg)
                 .setPositiveButton(R.string.log_clear, (d, w) -> {
+                    if (showingPreviousLog) showCurrentLog();
                     logText.setText("");
                     addLog(getString(R.string.log_clear_done));
                 })
@@ -1632,23 +1986,212 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private LinearLayout buildBottomBar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setBackgroundColor(0xE6101719);   // 深色浮层导航，与夜景面板统一
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        tabHome = tab(R.string.tab_home, v -> showTab(0));
-        tabLog = tab(R.string.tab_log, v -> showTab(1));
-        bar.addView(tabHome, rowParams());
-        bar.addView(tabLog, rowParams());
+    private void showPreviousLog() {
+        File previous = new File(getFilesDir(), "timerroot-last-session.log");
+        if (!previous.isFile() || previous.length() == 0) {
+            toast(getString(R.string.log_previous_empty));
+            return;
+        }
+        new Thread(() -> {
+            StringBuilder text = new StringBuilder();
+            appendFileTail(text, previous, (int) MAX_APP_LOG_FILE_BYTES);
+            ui.post(() -> {
+                if (logText == null) return;
+                showingPreviousLog = true;
+                previousLogButton.setText(R.string.log_current);
+                logText.setText(getString(R.string.log_previous_banner) + "\n" + text);
+                scrollToBottom();
+            });
+        }, "timerroot-previous-log").start();
+    }
+
+    private void showCurrentLog() {
+        showingPreviousLog = false;
+        if (previousLogButton != null) previousLogButton.setText(R.string.log_previous);
+        if (logText != null) logText.setText(uiLogText());
+        scrollToBottom();
+    }
+
+    private FrameLayout buildBottomBar() {
+        FrameLayout bar = new FrameLayout(this) {
+            private float downX;
+            private float downY;
+            private boolean dragging;
+
+            @Override
+            public boolean onInterceptTouchEvent(android.view.MotionEvent event) {
+                if (event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+                    downX = event.getX();
+                    downY = event.getY();
+                    dragging = false;
+                    return false;
+                }
+                if (event.getActionMasked() == android.view.MotionEvent.ACTION_MOVE) {
+                    float dx = event.getX() - downX;
+                    float dy = event.getY() - downY;
+                    if (Math.abs(dx) > dp(8) && Math.abs(dx) > Math.abs(dy) * 1.2f) {
+                        dragging = true;
+                        getParent().requestDisallowInterceptTouchEvent(true);
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            @Override
+            public boolean onTouchEvent(android.view.MotionEvent event) {
+                if (!dragging) return super.onTouchEvent(event);
+                float segment = Math.max(1f, (getWidth() - dp(16)) / 4f);
+                float center = Math.max(dp(8) + segment / 2f,
+                        Math.min(getWidth() - dp(8) - segment / 2f, event.getX()));
+                if (event.getActionMasked() == android.view.MotionEvent.ACTION_MOVE) {
+                    navSelectionIndicator.setTranslationX(center - segment / 2f - dp(8));
+                    navSelectionIndicator.setScaleX(1.08f);
+                    return true;
+                }
+                if (event.getActionMasked() == android.view.MotionEvent.ACTION_UP
+                        || event.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL) {
+                    int destination = Math.max(0, Math.min(3,
+                            (int) ((center - dp(8)) / segment)));
+                    dragging = false;
+                    navSelectionIndicator.animate().scaleX(1f).setDuration(180)
+                            .setInterpolator(new android.view.animation.OvershootInterpolator(1.25f)).start();
+                    showTab(destination);
+                    return true;
+                }
+                return true;
+            }
+        };
+        bar.setPadding(dp(8), dp(8), dp(8), dp(8));
+        bar.setClipToPadding(false);
+        bar.setClipChildren(false);
+        boolean miuixMode = "miuix".equalsIgnoreCase(novaThemeJson().optString("uiMode", "miuix"));
+        bar.setBackground(themedGlassBackground(true));
+        bar.setElevation(dp(miuixMode ? 8 : 12));
+        navBarContainer = bar;
+        if (novaThemeJson().optBoolean("enableFloatingBottomBarBlur", true)) {
+            ImageView glassBackdrop = new ImageView(this);
+            glassBackdrop.setScaleType(ImageView.ScaleType.FIT_XY);
+            GradientDrawable clipShape = new GradientDrawable();
+            clipShape.setColor(0xFFFFFFFF);
+            clipShape.setCornerRadius(dp(32));
+            glassBackdrop.setBackground(clipShape);
+            glassBackdrop.setClipToOutline(true);
+            glassBackdrop.setAlpha(0.58f);
+            if (Build.VERSION.SDK_INT >= 31) {
+                float blur = Math.max(12f, Math.min(36f,
+                        activeThemeVariant(novaThemeJson()).optInt("customBackgroundBlurPercent", 52) * 0.38f));
+                glassBackdrop.setRenderEffect(android.graphics.RenderEffect.createBlurEffect(
+                        blur, blur, android.graphics.Shader.TileMode.CLAMP));
+            }
+            bar.addView(glassBackdrop, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            bar.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override public void onLayoutChange(View view, int left, int top, int right, int bottom,
+                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                    if (right <= left || bottom <= top || backgroundImage == null
+                            || backgroundImage.getWidth() == 0 || backgroundImage.getHeight() == 0) return;
+                    int[] dock = new int[2];
+                    int[] background = new int[2];
+                    bar.getLocationInWindow(dock);
+                    backgroundImage.getLocationInWindow(background);
+                    android.graphics.Bitmap sampled = android.graphics.Bitmap.createBitmap(
+                            right - left, bottom - top, android.graphics.Bitmap.Config.ARGB_8888);
+                    android.graphics.Canvas canvas = new android.graphics.Canvas(sampled);
+                    canvas.translate(background[0] - dock[0], background[1] - dock[1]);
+                    backgroundImage.draw(canvas);
+                    glassBackdrop.setImageBitmap(sampled);
+                    glassBackdrop.setAlpha(0.58f);
+                    bar.removeOnLayoutChangeListener(this);
+                }
+            });
+        }
+
+        navSelectionIndicator = new View(this);
+        GradientDrawable active = new GradientDrawable();
+        active.setColor((themeAccentColor() & 0x00FFFFFF) | 0xD9000000);
+        active.setCornerRadius(dp("miuix".equalsIgnoreCase(novaThemeJson().optString("uiMode", "miuix")) ? 22 : 14));
+        navSelectionIndicator.setBackground(active);
+        navSelectionIndicator.setElevation(dp(0));
+        bar.addView(navSelectionIndicator, new FrameLayout.LayoutParams(
+                1, dp(44), Gravity.START | Gravity.CENTER_VERTICAL));
+
+        LinearLayout itemsRow = new LinearLayout(this);
+        itemsRow.setOrientation(LinearLayout.HORIZONTAL);
+        itemsRow.setGravity(Gravity.CENTER_VERTICAL);
+        itemsRow.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        tabHome = tab(R.string.tab_root, v -> showTab(0));
+        tabRoot = tab(R.string.tab_device, v -> showTab(1));
+        tabDevices = tab(R.string.tab_devices, v -> showTab(2));
+        tabLog = tab(R.string.tab_log, v -> showTab(3));
+        TextView[] items = {tabHome, tabRoot, tabDevices, tabLog};
+        int[] icons = {R.drawable.ic_key, R.drawable.ic_info,
+                R.drawable.ic_console, R.drawable.ic_log};
+        for (int i = 0; i < items.length; i++) {
+            TextView item = items[i];
+            android.graphics.drawable.Drawable icon = getDrawable(icons[i]).mutate();
+            icon.setTint(0xFFD8DBE3);
+            item.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            item.setTextColor(0xFFD8DBE3);
+            item.setCompoundDrawablesWithIntrinsicBounds(null, icon, null, null);
+            item.setCompoundDrawablePadding(dp(2));
+            item.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+            LinearLayout.LayoutParams params = rowParams();
+            params.setMargins(dp(2), 0, dp(2), 0);
+            itemsRow.addView(item, params);
+        }
+        bar.addView(itemsRow, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         return bar;
     }
 
     private void showTab(int index) {
+        if (index < 0 || index > 3) index = 0;
+        selectedTabIndex = index;
+        if (firstSetupPending || !hasNotificationAccess()) {
+            homePage.setVisibility(View.GONE);
+            rootPage.setVisibility(View.GONE);
+            devicesPage.setVisibility(View.GONE);
+            logPage.setVisibility(View.GONE);
+            if (navBarContainer != null) navBarContainer.setVisibility(View.GONE);
+            return;
+        }
+        if (navBarContainer != null) navBarContainer.setVisibility(View.VISIBLE);
         homePage.setVisibility(index == 0 ? View.VISIBLE : View.GONE);
-        logPage.setVisibility(index == 1 ? View.VISIBLE : View.GONE);
-        tabHome.setTextColor(index == 0 ? 0xFF72E5A7 : colorTextWeak);
-        tabLog.setTextColor(index == 1 ? 0xFF72E5A7 : colorTextWeak);
+        rootPage.setVisibility(index == 1 ? View.VISIBLE : View.GONE);
+        devicesPage.setVisibility(index == 2 ? View.VISIBLE : View.GONE);
+        logPage.setVisibility(index == 3 ? View.VISIBLE : View.GONE);
+        TextView[] tabs = {tabHome, tabRoot, tabDevices, tabLog};
+        for (int i = 0; i < tabs.length; i++) {
+            int color = index == i ? 0xFFFFFFFF : 0xFFD8DBE3;
+            tabs[i].setTextColor(color);
+            android.graphics.drawable.Drawable icon = tabs[i].getCompoundDrawables()[1];
+            if (icon != null) icon.setTint(color);
+        }
+        if (navBarContainer != null && navSelectionIndicator != null) {
+            final int targetIndex = index;
+            navBarContainer.post(() -> {
+                float segment = (navBarContainer.getWidth() - dp(16)) / 4f;
+                float target = dp(8) + segment * targetIndex;
+                android.view.ViewGroup.LayoutParams old = navSelectionIndicator.getLayoutParams();
+                FrameLayout.LayoutParams lp = old instanceof FrameLayout.LayoutParams
+                        ? (FrameLayout.LayoutParams) old
+                        : new FrameLayout.LayoutParams(Math.max(1, (int) segment), dp(44),
+                                Gravity.START | Gravity.CENTER_VERTICAL);
+                lp.width = Math.max(1, (int) segment);
+                navSelectionIndicator.setLayoutParams(lp);
+                android.graphics.drawable.Drawable bg = navSelectionIndicator.getBackground();
+                if (bg instanceof GradientDrawable) ((GradientDrawable) bg).setColor(
+                        (themeAccentColor() & 0x00FFFFFF) | 0xD9000000);
+                navSelectionIndicator.animate().cancel();
+                navSelectionIndicator.animate().translationX(target - dp(8)).scaleX(1.08f)
+                        .setDuration(260)
+                        .setInterpolator(new android.view.animation.OvershootInterpolator(1.15f))
+                        .withEndAction(() -> navSelectionIndicator.animate().scaleX(1f)
+                                .setDuration(120).start())
+                        .start();
+            });
+        }
     }
 
     // ------------------------------------------------------------ widgets
@@ -1672,10 +2215,12 @@ public class MainActivity extends Activity {
     private TextView tab(int textRes, View.OnClickListener click) {
         TextView view = new TextView(this);
         view.setText(textRes);
-        view.setTextColor(colorTextWeak);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        view.setTextColor(0xFFE8EAF0);
+        view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         view.setGravity(Gravity.CENTER);
-        view.setMinHeight(dp(48));
+        view.setMinHeight(dp(52));
+        view.setPadding(dp(2), dp(2), dp(2), dp(2));
         view.setOnClickListener(click);
         return view;
     }
@@ -1827,15 +2372,15 @@ public class MainActivity extends Activity {
         content.setPadding(dp(18), dp(8), dp(18), dp(8));
 
         TextView appeal = new TextView(this);
-        appeal.setText("各位大哥大姐帅哥美女行行好，软件开发不易需要资金维持生活希望各位支持一下小弟");
-        appeal.setTextColor(colorTextPrimary);
+        appeal.setText("TimerRoot-Next 仍在维护中。欢迎反馈问题；如果觉得有用，也可自愿支持后续开发。");
+        appeal.setTextColor(0xFFE0E8F0);
         appeal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         appeal.setLineSpacing(0f, 1.4f);
         content.addView(appeal);
 
         TextView authorContact = new TextView(this);
         authorContact.setText("作者 QQ：1029137619");
-        authorContact.setTextColor(0xFF18212B);
+        authorContact.setTextColor(0xFFE0E8F0);
         authorContact.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         authorContact.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         authorContact.setPadding(0, dp(14), 0, dp(4));
@@ -1850,7 +2395,7 @@ public class MainActivity extends Activity {
         }));
         TextView feedbackEmail = new TextView(this);
         feedbackEmail.setText("反馈邮箱：laobinggunzhao@gmail.com");
-        feedbackEmail.setTextColor(0xFF18212B);
+        feedbackEmail.setTextColor(0xFFE0E8F0);
         feedbackEmail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         feedbackEmail.setTextIsSelectable(true);
         LinearLayout.LayoutParams emailParams = new LinearLayout.LayoutParams(
@@ -1864,7 +2409,7 @@ public class MainActivity extends Activity {
 
         TextView walletTitle = new TextView(this);
         walletTitle.setText("USDT 钱包（TRC-20）");
-        walletTitle.setTextColor(colorTextSecondary);
+        walletTitle.setTextColor(0xFFE0E8F0);
         walletTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         LinearLayout.LayoutParams walletTitleParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1873,7 +2418,7 @@ public class MainActivity extends Activity {
 
         TextView wallet = new TextView(this);
         wallet.setText("TGgQZWAUr8oS4hNEFQ7RMGkPG73ygbqAtf");
-        wallet.setTextColor(0xFF075E9E);
+        wallet.setTextColor(getResources().getColor(R.color.accent_on_dark));
         wallet.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         wallet.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         wallet.setTextIsSelectable(true);
@@ -1894,8 +2439,8 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView dialogTitle = new TextView(this);
-        dialogTitle.setText("支持 TimerRoot 后续开发");
-        dialogTitle.setTextColor(0xFF18212B);
+        dialogTitle.setText("支持 TimerRoot-Next 后续开发");
+        dialogTitle.setTextColor(0xFFE0E8F0);
         dialogTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         dialogTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         dialogTitle.setPadding(dp(24), dp(18), dp(24), dp(8));
@@ -1903,7 +2448,12 @@ public class MainActivity extends Activity {
         AlertDialog sponsorDialog = new AlertDialog.Builder(this)
                 .setCustomTitle(dialogTitle)
                 .setView(scroll)
-                .setPositiveButton("进入应用", null)
+                .setNegativeButton("稍后", (dialog, which) -> {
+                    sponsorDialogCompletedThisLaunch = true;
+                })
+                .setPositiveButton("进入应用", (dialog, which) -> {
+                    sponsorDialogCompletedThisLaunch = true;
+                })
                 .create();
         sponsorDialog.setCancelable(false);
         sponsorDialog.setCanceledOnTouchOutside(false);
@@ -1912,10 +2462,11 @@ public class MainActivity extends Activity {
             tryInstallPendingGithubUpdate();
         });
         sponsorDialog.setOnShowListener(d -> {
-            sponsorDialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(0xFF146C43);
+            sponsorDialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                    .setTextColor(getResources().getColor(R.color.accent_on_dark));
             if (sponsorDialog.getWindow() != null) {
                 GradientDrawable background = new GradientDrawable();
-                background.setColor(0xFFF5F7FB);
+                background.setColor(0xE61B1A24);
                 background.setCornerRadius(dp(24));
                 sponsorDialog.getWindow().setBackgroundDrawable(background);
             }
@@ -1995,7 +2546,7 @@ public class MainActivity extends Activity {
     private void addSponsorQr(LinearLayout parent, String label, int imageResource) {
         TextView title = new TextView(this);
         title.setText(label + "收款码");
-        title.setTextColor(colorTextPrimary);
+        title.setTextColor(0xFFE0E8F0);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
@@ -2007,7 +2558,7 @@ public class MainActivity extends Activity {
         image.setImageResource(imageResource);
         image.setScaleType(ImageView.ScaleType.FIT_CENTER);
         image.setAdjustViewBounds(true);
-        image.setMaxHeight(dp(430));
+        image.setMaxHeight(dp(250));
         LinearLayout.LayoutParams imageParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         imageParams.topMargin = dp(6);
@@ -2138,7 +2689,7 @@ public class MainActivity extends Activity {
             summary += " · root 已获取 · 本次开机有效";
         } else if (adb) {
             statusTitle.setText(adbReadyCache ? "无线调试已连接"
-                    : (adbPairingPending ? "配对中" : "还没连"));
+                            : (adbPairingPending ? "配对中" : "ADB无线调试未连接"));
             statusTitle.setTextColor(adbReadyCache ? colorGreen
                     : (adbPairingPending ? colorAmber : colorTextSecondary));
             statusSubtitle.setText(adbReadyCache
@@ -2153,12 +2704,12 @@ public class MainActivity extends Activity {
             statusTitle.setText(R.string.status_connected);
             statusTitle.setTextColor(colorAmber);
             statusSubtitle.setText(authorized
-                    ? "Shizuku is running · connecting..."
-                    : "Shizuku is running · grant permission");
+                    ? R.string.status_shizuku_connecting
+                    : R.string.status_shizuku_grant);
         } else {
             statusTitle.setText(R.string.status_disconnected);
             statusTitle.setTextColor(colorTextSecondary);
-            statusSubtitle.setText("Start Shizuku first");
+            statusSubtitle.setText(R.string.status_start_shizuku);
         }
         statusSummary.setText(summary);
 
@@ -2193,7 +2744,7 @@ public class MainActivity extends Activity {
             } else if (i == current) {
                 stepDots[i].setText("•");
                 stepDots[i].setTextColor(colorAmber);
-                stepLabels[i].setTextColor(colorTextPrimary);
+                stepLabels[i].setTextColor(colorGreen);
             } else {
                 stepDots[i].setText("•");
                 stepDots[i].setTextColor(colorTextWeak);
@@ -2353,6 +2904,20 @@ public class MainActivity extends Activity {
      * 或者手工写；导入后下次「准备」按 release 匹配自动取用，不用重新打包 APK。
      */
     private static final int REQ_IMG = 0x0C10;
+    private static final int REQ_NOVA_THEME = 0x0C11;
+
+    /** Opens the system picker for a downloaded SukiSU Nova theme package. */
+    private void pickNovaThemePackage() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQ_NOVA_THEME);
+        } catch (Throwable t) {
+            addLog("主题文件选择器打不开：" + t.getMessage());
+            toast("无法打开主题文件选择器");
+        }
+    }
 
     /**
      * 选一份 boot.img，在设备上直接推导 conf（不用 PC）。
@@ -2453,7 +3018,7 @@ public class MainActivity extends Activity {
     private void promptOtaUrl() {
         final EditText input = new EditText(this);
         input.setSingleLine(true);
-        input.setHint("https://…/payload.bin 或 OTA zip 直链");
+        input.setHint("payload.bin、OTA zip 或 Fastboot .tgz 直链");
         /*
          * 每次都从空开始。上一次的链接还留着（成功推过一次才存），但不自动填 ——
          * 过期链接带签名参数，直接塞进输入框很容易让人以为"这次用的是新的"。
@@ -2474,8 +3039,9 @@ public class MainActivity extends Activity {
         form.addView(downloadSite);
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle("从 OTA链接推导")
-                .setMessage("只下载 boot 分区（通常几十 MB），不会整包下载几个 GB。\n"
-                        + "支持直链 payload.bin，也支持 payload.bin 以 Stored 方式存放的 OTA zip。")
+                .setMessage("payload.bin 和 Stored payload 的 OTA zip 只读取 boot 所需数据。\n"
+                        + "Fastboot .tgz 可提取 images/boot.img，但 gzip 是顺序流，需从头扫描到 boot；压缩包较大时会消耗较多流量。\n"
+                        + "TRZ（包括 TGZ 内嵌 TRZ）暂不支持；检测到后请先用其他方式提取 boot.img，再选择本地导入。")
                 .setView(form)
                 .setPositiveButton("开始", null)
                 .setNegativeButton("取消", null);
@@ -2493,7 +3059,7 @@ public class MainActivity extends Activity {
                 return;
             }
             dialog.dismiss();
-            showTab(1);
+            showTab(3);
             firstSetupOperationActive = firstSetupPending;
             updateFirstSetupOverlay();
             setFirstSetupProgress(true, 0, "已提交 OTA 链接，正在启动下载与解析…");
@@ -2574,7 +3140,9 @@ public class MainActivity extends Activity {
                 Class<?> c = Class.forName("com.kpgc.timerroot.ota.OtaBoot");
                 java.util.function.Consumer<String> sink = line -> {
                     addLog(line);
-                    if (line.startsWith("[ota-progress]")) {
+                    if (line.startsWith("[ota-progress-tgz]")) {
+                        updateOtaDownloadProgress("[ota-progress]" + line.substring("[ota-progress-tgz]".length()));
+                    } else if (line.startsWith("[ota-progress]")) {
                         updateOtaDownloadProgress(line);
                     } else {
                         appendFirstSetupLog(line);
@@ -2583,8 +3151,10 @@ public class MainActivity extends Activity {
                     if (progress != null) {
                         ui.post(() -> {
                             if (progress.isShowing()) {
-                                progress.setMessage(line.startsWith("[ota-progress]")
-                                        ? "正在下载 OTA boot 数据…" : line);
+                                progress.setMessage(line.startsWith("[ota-progress-tgz]")
+                                        ? "正在顺序扫描 TGZ（可能需读取大部分或全部包体）…"
+                                        : line.startsWith("[ota-progress]")
+                                            ? "正在下载 OTA boot 数据…" : line);
                             }
                         });
                     }
@@ -2743,7 +3313,7 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        if (request != REQ_CONF && request != REQ_IMG) {
+        if (request != REQ_CONF && request != REQ_IMG && request != REQ_NOVA_THEME) {
             return;
         }
         if (result != RESULT_OK || data == null || data.getData() == null) {
@@ -2756,6 +3326,10 @@ public class MainActivity extends Activity {
             return;
         }
         final Uri uri = data.getData();
+        if (request == REQ_NOVA_THEME) {
+            importNovaThemePackage(uri);
+            return;
+        }
         String name = "imported.conf";
         long expectedImageBytes = -1L;
         try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
@@ -2841,6 +3415,693 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    /** Imports a Nova theme package off the UI thread, then applies supported visuals. */
+    private void importNovaThemePackage(Uri uri) {
+        addLog("正在导入 SukiSU Nova 主题包…");
+        new Thread(() -> {
+            try (java.io.InputStream input = getContentResolver().openInputStream(uri)) {
+                if (input == null) throw new java.io.IOException("读不到主题包");
+                applyNovaThemePackage(input);
+            } catch (Throwable t) {
+                Throwable cause = t.getCause() == null ? t : t.getCause();
+                String message = cause.getMessage() == null ? cause.toString() : cause.getMessage();
+                ui.post(() -> {
+                    addLog("Nova 主题导入失败：" + message);
+                    toast("主题导入失败：" + message);
+                });
+            }
+        }, "TimerRoot-NovaThemeImport").start();
+    }
+
+    /** Opens the native Nova mirror catalog; the default public-store flow is guest access. */
+    private float swipeStartX = Float.NaN;
+    private float swipeStartY = Float.NaN;
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        org.json.JSONObject settings = novaThemeJson();
+        boolean swipeNavigation = settings.optBoolean("enableSwipeDismiss", false)
+                || settings.optInt("pagerInterceptionMode", 0) != 0;
+        if (swipeNavigation) {
+            if (event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+                swipeStartX = event.getX();
+                swipeStartY = event.getY();
+            } else if (event.getActionMasked() == android.view.MotionEvent.ACTION_UP
+                    && !Float.isNaN(swipeStartX)) {
+                float dx = event.getX() - swipeStartX;
+                float dy = event.getY() - swipeStartY;
+                if (Math.abs(dx) > dp(96) && Math.abs(dy) < dp(64)) {
+                    showTab(Math.max(0, Math.min(3, selectedTabIndex + (dx < 0 ? 1 : -1))));
+                    swipeStartX = Float.NaN;
+                    return true;
+                }
+                swipeStartX = Float.NaN;
+            }
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (selectedTabIndex != 0) showTab(0);
+        else super.onBackPressed();
+    }
+
+    private void installNovaPredictiveBack() {
+        if (Build.VERSION.SDK_INT < 33 || !novaThemeJson().optBoolean("enablePredictiveBack", false)) return;
+        novaBackCallback = () -> {
+            if (selectedTabIndex != 0) showTab(0);
+            else finish();
+        };
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, novaBackCallback);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33 && novaBackCallback != null) {
+            try { getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(novaBackCallback); }
+            catch (Throwable ignored) { }
+            novaBackCallback = null;
+        }
+        super.onDestroy();
+    }
+
+    private void openNovaThemeStore() {
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(16), dp(8), dp(16), dp(12));
+        TextView status = new TextView(this);
+        status.setText("正在连接主题商店…");
+        status.setTextColor(0xFFE0E8F0);
+        status.setPadding(0, dp(12), 0, dp(12));
+        list.addView(status);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(list);
+        scroll.setOnScrollChangeListener((View v, int sx, int sy, int oldSx, int oldSy) -> loadVisibleNovaPreviews(list, sy, scroll));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("SukiSU Nova 主题商店")
+                .setView(scroll)
+                .setNegativeButton("关闭", null)
+                .create();
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            android.view.Window window = dialog.getWindow();
+            window.setBackgroundDrawable(themedGlassBackground(false));
+            window.setDimAmount(0.30f);
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    Method enable = android.view.Window.class.getMethod(
+                            "setBackgroundBlurEnabled", boolean.class);
+                    enable.invoke(window, true);
+                    Method radius = android.view.Window.class.getMethod(
+                            "setBackgroundBlurRadius", int.class);
+                    radius.invoke(window, dp(48));
+                } catch (Throwable t) {
+                    Log.i(TAG, "theme-store window blur unavailable; frosted content fallback active: " + t);
+                }
+            }
+            applyFrostedBackdrop(scroll, false);
+        }
+        if (dialog.getButton(AlertDialog.BUTTON_NEGATIVE) != null) {
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(0xFFE0E8F0);
+        }
+        new Thread(() -> {
+            Object session = null;
+            Object[] themes = null;
+            Throwable lastError = null;
+            java.util.ArrayList<String> mirrorErrors = new java.util.ArrayList<>();
+            String[] mirrors = new String[0];
+            try {
+                // Share Nova's signed-in account identity only. Device refresh tokens are single-use
+                // rotating credentials and must never be shared between the two app processes.
+                Class<?> client = Class.forName("com.kpgc.timerroot.ota.NovaThemeStoreClient");
+                mirrors = (String[]) client.getMethod("orderedMirrors", android.content.Context.class).invoke(null, this);
+                for (String base : mirrors) {
+                    try {
+                        org.json.JSONObject identity = readSukiSuNovaAccountIdentity(base);
+                        session = client.getMethod("openGuestSession", String.class, android.content.Context.class,
+                                        String.class, String.class)
+                                .invoke(null, base, this, identity.optString("userId"), identity.optString("token"));
+                        themes = (Object[]) client.getMethod("listThemes", session.getClass()).invoke(null, session);
+                        break;
+                    } catch (Throwable t) {
+                        lastError = t.getCause() == null ? t : t.getCause();
+                        if (shouldResetNovaAuthorization(lastError)) {
+                            try {
+                                client.getMethod("resetDeviceAuthorization", android.content.Context.class, String.class)
+                                        .invoke(null, this, base);
+                                addLog("Nova 主题授权失效，已重置本机该源凭据并自动重试一次");
+                                org.json.JSONObject identity = readSukiSuNovaAccountIdentity(base);
+                                session = client.getMethod("openGuestSession", String.class,
+                                                android.content.Context.class, String.class, String.class)
+                                        .invoke(null, base, this, identity.optString("userId"), identity.optString("token"));
+                                themes = (Object[]) client.getMethod("listThemes", session.getClass())
+                                        .invoke(null, session);
+                                break;
+                            } catch (Throwable retryError) {
+                                lastError = retryError.getCause() == null ? retryError : retryError.getCause();
+                            }
+                        }
+                        mirrorErrors.add(base + " — " + (lastError.getMessage() == null
+                                ? lastError.getClass().getSimpleName() : lastError.getMessage()));
+                        session = null;
+                        themes = null;
+                        if (!shouldTryNextNovaMirror(lastError)) break;
+                    }
+                }
+                if (session == null || themes == null) {
+                    throw new java.io.IOException(mirrorErrors.isEmpty() ? "所有主题源暂不可用"
+                            : String.join("\n", mirrorErrors));
+                }
+                final Object storeSession = session;
+                final Object[] entries = themes;
+                ui.post(() -> {
+                    if (!dialog.isShowing()) return;
+                    list.removeAllViews();
+                    if (entries.length == 0) {
+                        status.setText("主题目录为空");
+                        list.addView(status);
+                        return;
+                    }
+                    for (Object theme : entries) {
+                        addNovaThemeCard(list, storeSession, theme, dialog);
+                    }
+                    list.post(() -> loadVisibleNovaPreviews(list, scroll.getScrollY(), scroll));
+                });
+            } catch (Throwable t) {
+                Throwable cause = t.getCause() == null ? t : t.getCause();
+                String message = cause.getMessage() == null ? cause.toString() : cause.getMessage();
+                boolean deviceQuotaFull = message.contains("有效设备数量已达上限") || message.contains("设备数量已达上限");
+                if (deviceQuotaFull) {
+                    message += "\n镜像设备名额已满；登录账号后撤销旧凭据，再签发一份新的设备凭据。";
+                }
+                final String displayMessage = message;
+                final String deviceManagerBase = mirrors.length == 0 ? "https://themes.oddnexus.top/" : mirrors[0];
+                ui.post(() -> {
+                    if (dialog.isShowing()) {
+                        status.setText("主题商店加载失败：" + displayMessage);
+                        list.removeAllViews();
+                        list.addView(status);
+                        TextView accountButton = firstSetupButton("登录/注册", true,
+                                v -> openNovaAccountDeviceManager(deviceManagerBase));
+                        LinearLayout.LayoutParams accountParams = new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                        accountParams.topMargin = dp(14);
+                        accountParams.bottomMargin = dp(8);
+                        list.addView(accountButton, accountParams);
+                        TextView retryButton = firstSetupButton("重试连接", false, v -> {
+                            if (dialog.isShowing()) dialog.dismiss();
+                            openNovaThemeStore();
+                        });
+                        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                        retryParams.topMargin = dp(4);
+                        list.addView(retryButton, retryParams);
+                    }
+                    addLog("Nova 主题商店加载失败：" + displayMessage);
+                });
+            }
+        }, "TimerRoot-NovaThemeStore").start();
+    }
+
+    private boolean shouldTryNextNovaMirror(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            if (t instanceof java.net.ConnectException || t instanceof java.net.SocketTimeoutException ||
+                    t instanceof java.net.UnknownHostException || t instanceof javax.net.ssl.SSLException) return true;
+            String message = t.getMessage();
+            if (message != null && (message.contains("HTTP 502") || message.contains("HTTP 503") ||
+                    message.contains("HTTP 504") || message.contains("HTTP 401") || message.contains("HTTP 403") ||
+                    message.contains("database error") ||
+                    message.contains("凭证已过期") || message.contains("撤销或重复使用") ||
+                    message.contains("重新授权"))) return true;
+        }
+        return false;
+    }
+
+    private boolean shouldResetNovaAuthorization(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            String message = t.getMessage();
+            if (message != null && (message.contains("HTTP 401") || message.contains("HTTP 403") ||
+                    message.contains("已撤销或过期") || message.contains("凭据已过期") ||
+                    message.contains("凭证已过期") || message.contains("撤销或重复使用") ||
+                    message.contains("重新授权") ||
+                    message.contains("凭据刷新响应无效"))) return true;
+        }
+        return false;
+    }
+
+    /** Reads Nova's signed-in account session for client/access; device refresh credentials stay app-local. */
+    private org.json.JSONObject readSukiSuNovaAccountIdentity(String baseUrl) {
+        org.json.JSONObject identity = new org.json.JSONObject();
+        try {
+            String xml = execNovaRootCommand(
+                    "cat /data/user/0/com.sukisu.nova/shared_prefs/theme_account.xml");
+            if (xml == null || !xml.contains("<map")) return identity;
+            org.xmlpull.v1.XmlPullParser parser = android.util.Xml.newPullParser();
+            parser.setInput(new java.io.StringReader(xml));
+            String sessionsJson = null;
+            int event = parser.getEventType();
+            while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                if (event == org.xmlpull.v1.XmlPullParser.START_TAG && "string".equals(parser.getName())
+                        && "sessions".equals(parser.getAttributeValue(null, "name"))) {
+                    sessionsJson = parser.nextText();
+                    break;
+                }
+                event = parser.next();
+            }
+            if (sessionsJson == null) return identity;
+            org.json.JSONObject sessions = new org.json.JSONObject(sessionsJson);
+            String normalizedBase = baseUrl.trim().replaceAll("/+$", "") + "/";
+            java.util.Set<String> builtInMirrors = new java.util.HashSet<>(java.util.Arrays.asList(
+                    "https://themes.oddnexus.top/",
+                    "https://themes.neko.shirkneko.top:8443/",
+                    "https://themes.zako.shirkneko.top:20005/",
+                    "https://themes.shirkneko.top:41112/"));
+            org.json.JSONObject fallback = null;
+            java.util.Iterator<String> keys = sessions.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                org.json.JSONObject session = sessions.optJSONObject(key);
+                if (session == null || session.optString("token").isBlank()) continue;
+                String sessionBase = session.optString("baseUrl");
+                String keyBase = key.trim().replaceAll("/+$", "") + "/";
+                String savedBase = sessionBase.isBlank() ? keyBase : sessionBase.trim().replaceAll("/+$", "") + "/";
+                if (keyBase.equals(normalizedBase) || savedBase.equals(normalizedBase)) return session;
+                if (fallback == null && builtInMirrors.contains(savedBase)) fallback = session;
+            }
+            return fallback == null ? identity : fallback;
+        } catch (Throwable ignored) {
+            return identity;
+        }
+    }
+
+    private String execNovaRootCommand(String command) throws Exception {
+        String suResult = null;
+        try {
+            Process process = Runtime.getRuntime().exec(new String[]{"/system/bin/su", "-c", command});
+            process.getOutputStream().close();
+            java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+            try (java.io.InputStream input = process.getInputStream()) {
+                byte[] buffer = new byte[4096];
+                int count;
+                while ((count = input.read(buffer)) >= 0) output.write(buffer, 0, count);
+            }
+            int exitCode = process.waitFor();
+            suResult = output.toString("UTF-8");
+            if (exitCode == 0 && (suResult.contains("accessToken") || suResult.contains("refreshToken") ||
+                    suResult.contains("theme_store_token") || suResult.contains("__NOVA_PREFS_SAVED__") ||
+                    (suResult.contains("sessions") && suResult.contains("baseUrl")))) {
+                return suResult;
+            }
+        } catch (Throwable ignored) {
+            // Try TimerRoot's persistent root shell as a fallback.
+        }
+        if (service != null) {
+            try {
+                String result = service.execRoot(command);
+                if (result != null && !result.contains("root Shell 未打开") && !result.startsWith("命令执行失败") &&
+                        (result.contains("accessToken") || result.contains("refreshToken") ||
+                                result.contains("theme_store_token") || result.contains("__NOVA_PREFS_SAVED__") ||
+                                (result.contains("sessions") && result.contains("baseUrl")))) {
+                    return result;
+                }
+            } catch (Throwable ignored) {
+                // Fall through to a useful error below.
+            }
+        }
+        if (suResult != null) return suResult;
+        throw new java.io.IOException("su 与 TimerRoot root shell 均未返回凭据内容");
+    }
+
+    private void showNovaThemeSourceSettings() {
+        try {
+            Class<?> client = Class.forName("com.kpgc.timerroot.ota.NovaThemeStoreClient");
+            String[] mirrors = (String[]) client.getMethod("orderedMirrors", android.content.Context.class).invoke(null, this);
+            if (mirrors.length == 0) throw new java.io.IOException("没有可用的主题镜像");
+            String[] labels = new String[mirrors.length];
+            for (int i = 0; i < mirrors.length; i++) {
+                labels[i] = mirrors[i].replace("https://", "").replace("http://", "").replaceAll("/$", "");
+            }
+            final int[] selected = {0};
+            new AlertDialog.Builder(this)
+                    .setTitle("主题镜像源管理")
+                    .setMessage("凭据由 TimerRoot 独立保存并自动刷新。重置只清除本机凭据；镜像服务端的旧设备记录需由该镜像管理端释放。")
+                    .setSingleChoiceItems(labels, 0, (d, which) -> selected[0] = which)
+                    .setPositiveButton("切换并连接", (d, which) -> {
+                        try {
+                            client.getMethod("setSelectedMirror", android.content.Context.class, String.class)
+                                    .invoke(null, this, mirrors[selected[0]]);
+                            openNovaThemeStore();
+                        } catch (Throwable t) {
+                            toast("保存镜像失败：" + (t.getCause() == null ? t.getMessage() : t.getCause().getMessage()));
+                        }
+                    })
+                    .setNeutralButton("重置该源授权", (d, which) -> new AlertDialog.Builder(this)
+                            .setTitle("重置设备授权？")
+                            .setMessage("这会清除 TimerRoot 在所选镜像的本地凭据，并在下次连接时重新申请；不会删除镜像服务端的旧设备记录。")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("重置并连接", (confirm, result) -> {
+                                try {
+                                    String base = mirrors[selected[0]];
+                                    client.getMethod("setSelectedMirror", android.content.Context.class, String.class)
+                                            .invoke(null, this, base);
+                                    client.getMethod("resetDeviceAuthorization", android.content.Context.class, String.class)
+                                            .invoke(null, this, base);
+                                    openNovaThemeStore();
+                                } catch (Throwable t) {
+                                    Throwable cause = t.getCause() == null ? t : t.getCause();
+                                    toast("重置设备授权失败：" + cause.getMessage());
+                                }
+                            }).show())
+                    .setNegativeButton("更改令牌", (d, which) -> showNovaMirrorTokenDialog(mirrors[selected[0]]))
+                    .show();
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() == null ? t : t.getCause();
+            toast("主题镜像设置失败：" + cause.getMessage());
+        }
+    }
+
+    private void showNovaMirrorTokenDialog(String base) {
+        android.widget.EditText tokenInput = new android.widget.EditText(this);
+        tokenInput.setSingleLine(false);
+        tokenInput.setMinLines(4);
+        tokenInput.setMaxLines(10);
+        tokenInput.setGravity(Gravity.TOP | Gravity.START);
+        tokenInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT |
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        tokenInput.setHint("粘贴 accessToken，或粘贴 /account/api/access 返回的完整 JSON");
+        int padding = dp(20);
+        tokenInput.setPadding(padding, dp(12), padding, dp(12));
+        new AlertDialog.Builder(this)
+                .setTitle("更改镜像访问令牌")
+                .setMessage("独立设备管理：" + base + "account\n先在网页撤销旧设备并签发新凭据，再粘贴 JSON。")
+                .setView(tokenInput)
+                .setPositiveButton("保存并连接", (d, which) -> {
+                    try {
+                        Class<?> client = Class.forName("com.kpgc.timerroot.ota.NovaThemeStoreClient");
+                        client.getMethod("setSelectedMirror", android.content.Context.class, String.class)
+                                .invoke(null, this, base);
+                        client.getMethod("setMirrorToken", android.content.Context.class, String.class, String.class)
+                                .invoke(null, this, base, tokenInput.getText().toString());
+                        openNovaThemeStore();
+                    } catch (Throwable t) {
+                        Throwable cause = t.getCause() == null ? t : t.getCause();
+                        toast("保存令牌失败：" + cause.getMessage());
+                    }
+                })
+                .setNeutralButton("打开设备管理", (d, which) -> openNovaAccountDeviceManager(base))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void openNovaAccountDeviceManager(String base) {
+        showNovaAccountLoginDialog(base);
+    }
+
+    private void showNovaAccountLoginDialog(String base) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(4), dp(20), 0);
+        EditText login = new EditText(this);
+        login.setHint("用户名或邮箱");
+        EditText password = new EditText(this);
+        password.setHint("密码");
+        password.setInputType(android.text.InputType.TYPE_CLASS_TEXT |
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        form.addView(login, new LinearLayout.LayoutParams(-1, -2));
+        form.addView(password, new LinearLayout.LayoutParams(-1, -2));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("镜像账号登录")
+                .setMessage("先注册并完成邮箱验证，再登录管理设备凭据。")
+                .setView(form)
+                .setPositiveButton("登录", null)
+                .setNeutralButton("注册", (d, w) -> showNovaAccountRegisterDialog(base))
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String account = login.getText().toString().trim();
+            String secret = password.getText().toString();
+            if (account.isEmpty() || secret.isEmpty()) { toast("请输入账号和密码"); return; }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            new Thread(() -> {
+                try {
+                    Class<?> client = Class.forName("com.kpgc.timerroot.ota.NovaThemeStoreClient");
+                    client.getMethod("loginAccount", android.content.Context.class, String.class, String.class, String.class)
+                            .invoke(null, this, base, account, secret);
+                    ui.post(() -> { dialog.dismiss(); showNovaAccountDevicesDialog(base); });
+                } catch (Throwable t) {
+                    Throwable cause = t.getCause() == null ? t : t.getCause();
+                    ui.post(() -> { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true); toast("登录失败：" + cause.getMessage()); });
+                }
+            }, "TimerRoot-ThemeAccountLogin").start();
+        }));
+        dialog.show();
+    }
+
+    private void showNovaAccountRegisterDialog(String base) {
+        openUrl(base.replaceAll("/+$", "") + "/account/login");
+    }
+
+    private void showNovaAccountDevicesDialog(String base) {
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(18), dp(4), dp(18), dp(8));
+        TextView status = new TextView(this); status.setText("正在读取设备凭据…"); list.addView(status);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("我的镜像设备").setView(list)
+                .setPositiveButton("签发新凭据", null).setNegativeButton("关闭", null).create();
+        dialog.setOnShowListener(d -> {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> showNovaIssueDeviceDialog(base, dialog));
+            loadNovaAccountDevices(base, list, status, dialog);
+        });
+        dialog.show();
+    }
+
+    private void loadNovaAccountDevices(String base, LinearLayout list, TextView status, AlertDialog dialog) {
+        new Thread(() -> {
+            try {
+                Class<?> client = Class.forName("com.kpgc.timerroot.ota.NovaThemeStoreClient");
+                org.json.JSONObject data = (org.json.JSONObject) client.getMethod("listAccountDevices", android.content.Context.class, String.class).invoke(null, this, base);
+                org.json.JSONArray devices = data.optJSONArray("credentials");
+                ui.post(() -> {
+                    list.removeAllViews();
+                    if (devices == null || devices.length() == 0) { status.setText("没有已签发设备"); list.addView(status); return; }
+                    for (int i = 0; i < devices.length(); i++) {
+                        org.json.JSONObject item = devices.optJSONObject(i); if (item == null) continue;
+                        LinearLayout row = new LinearLayout(this); row.setGravity(Gravity.CENTER_VERTICAL);
+                        TextView text = new TextView(this); text.setText(item.optString("name", "未命名设备") + " · " + (item.optBoolean("revoked") ? "已撤销" : "有效")); text.setPadding(0, dp(8), dp(8), dp(8)); row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
+                        if (!item.optBoolean("revoked")) { Button revoke = new Button(this); revoke.setText("撤销"); revoke.setOnClickListener(v -> revokeNovaAccountDevice(base, item.optString("id"), list, status, dialog)); row.addView(revoke); }
+                        list.addView(row);
+                    }
+                });
+            } catch (Throwable t) { Throwable cause = t.getCause() == null ? t : t.getCause(); ui.post(() -> status.setText("读取失败：" + cause.getMessage())); }
+        }, "TimerRoot-ThemeAccountDevices").start();
+    }
+
+    private void revokeNovaAccountDevice(String base, String id, LinearLayout list, TextView status, AlertDialog dialog) {
+        new Thread(() -> { try { Class<?> c = Class.forName("com.kpgc.timerroot.ota.NovaThemeStoreClient"); c.getMethod("revokeAccountDevice", android.content.Context.class, String.class, String.class).invoke(null, this, base, id); ui.post(() -> loadNovaAccountDevices(base, list, status, dialog)); } catch (Throwable t) { Throwable x = t.getCause() == null ? t : t; ui.post(() -> toast("撤销失败：" + x.getMessage())); } }, "TimerRoot-ThemeAccountRevoke").start();
+    }
+
+    private void showNovaIssueDeviceDialog(String base, AlertDialog parent) {
+        EditText name = new EditText(this); name.setHint("设备名称");
+        new AlertDialog.Builder(this).setTitle("签发新设备凭据").setView(name)
+                .setPositiveButton("签发", (d, w) -> {
+                    String issueName = name.getText().toString().trim();
+                    if (issueName.isEmpty()) issueName = "TimerRoot";
+                    final String requestedName = issueName;
+                    new Thread(() -> {
+                        try {
+                            Class<?> c = Class.forName("com.kpgc.timerroot.ota.NovaThemeStoreClient");
+                            org.json.JSONObject result = (org.json.JSONObject) c.getMethod(
+                                    "issueAccountDevice", android.content.Context.class,
+                                    String.class, String.class, int.class)
+                                    .invoke(null, this, base, requestedName, 90);
+                            c.getMethod("importDeviceCredential", android.content.Context.class,
+                                    String.class, String.class)
+                                    .invoke(null, this, base, result.toString());
+                            ui.post(() -> {
+                                parent.dismiss();
+                                toast("设备凭据已导入，正在连接主题商店");
+                                openNovaThemeStore();
+                            });
+                        } catch (Throwable t) {
+                            Throwable cause = t.getCause() == null ? t : t.getCause();
+                            ui.post(() -> toast("签发失败：" + cause.getMessage()));
+                        }
+                    }, "TimerRoot-ThemeAccountIssue").start();
+                }).setNegativeButton("取消", null).show();
+    }
+
+    /** Adds a store card with lazy preview and verified one-tap download/apply. */
+    private void addNovaThemeCard(LinearLayout list, Object session, Object theme, AlertDialog dialog) {
+        try {
+            Class<?> themeClass = theme.getClass();
+            String name = String.valueOf(themeClass.getField("name").get(theme));
+            String author = String.valueOf(themeClass.getField("author").get(theme));
+            String description = String.valueOf(themeClass.getField("description").get(theme));
+            String license = String.valueOf(themeClass.getField("license").get(theme));
+            String tags = String.valueOf(themeClass.getField("tags").get(theme));
+            String previewPath = String.valueOf(themeClass.getField("previewPath").get(theme));
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+            card.setBackground(themedGlassBackground(false));
+            LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cardParams.bottomMargin = dp(12);
+            list.addView(card, cardParams);
+            TextView title = new TextView(this);
+            title.setText(name);
+            title.setTextColor(colorTextSecondary);
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+            title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            card.addView(title);
+            TextView details = new TextView(this);
+            details.setText(author + (tags.isEmpty() ? "" : " · " + tags)
+                    + (license.isEmpty() ? "" : " · " + license)
+                    + (description.isEmpty() ? "" : "\n" + description));
+            details.setTextColor(colorTextSecondary);
+            details.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            details.setPadding(0, dp(4), 0, dp(8));
+            card.addView(details);
+            ImageView preview = new ImageView(this);
+            preview.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            preview.setVisibility(View.GONE);
+            card.addView(preview, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(180)));
+            preview.setTag("pending:" + previewPath);
+            TextView install = firstSetupButton("下载并应用", true, v -> downloadAndApplyNovaTheme(session, theme, dialog));
+            card.addView(install);
+            if (!previewPath.isEmpty()) card.setTag(new Object[]{session, previewPath, dialog, preview});
+        } catch (Throwable t) {
+            addLog("主题卡片读取失败：" + t.getMessage());
+        }
+    }
+
+    /** Fetch preview imagery only for cards currently in the viewport and decode it sampled. */
+    private void loadVisibleNovaPreviews(LinearLayout list, int scrollY, ScrollView scroll) {
+        int viewportBottom = scrollY + scroll.getHeight();
+        for (int i = 0; i < list.getChildCount(); i++) {
+            View child = list.getChildAt(i);
+            Object value = child.getTag();
+            if (!(value instanceof Object[]) || child.getTop() > viewportBottom || child.getBottom() < scrollY) continue;
+            Object[] data = (Object[]) value;
+            ImageView image = (ImageView) data[3];
+            Object marker = image.getTag();
+            if (!(marker instanceof String) || !((String) marker).startsWith("pending:")) continue;
+            image.setTag("loading");
+            Object session = data[0];
+            String path = (String) data[1];
+            AlertDialog dialog = (AlertDialog) data[2];
+            new Thread(() -> {
+                android.graphics.Bitmap bitmap = null;
+                try {
+                    Class<?> client = Class.forName("com.kpgc.timerroot.ota.NovaThemeStoreClient");
+                    byte[] bytes = (byte[]) client.getMethod("loadPreview", session.getClass(), String.class)
+                            .invoke(null, session, path);
+                    if (bytes != null && bytes.length > 0) {
+                        android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+                        bounds.inJustDecodeBounds = true;
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                        int sample = 1;
+                        while (Math.max(bounds.outWidth / sample, bounds.outHeight / sample) > 900) sample *= 2;
+                        android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+                        options.inSampleSize = sample;
+                        options.inPreferredConfig = android.graphics.Bitmap.Config.RGB_565;
+                        bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+                    }
+                } catch (Throwable ignored) { }
+                final android.graphics.Bitmap loaded = bitmap;
+                ui.post(() -> {
+                    if (loaded != null && dialog.isShowing() && "loading".equals(image.getTag())) {
+                        image.setImageBitmap(loaded);
+                        image.setVisibility(View.VISIBLE);
+                        image.setTag("loaded");
+                    }
+                });
+            }, "TimerRoot-NovaThemePreview").start();
+        }
+    }
+
+    private void downloadAndApplyNovaTheme(Object session, Object theme, AlertDialog dialog) {
+        toast("正在下载主题包…");
+        new Thread(() -> {
+            File packageFile = new File(getCacheDir(), "nova-theme-download.sukisu");
+            try {
+                Class<?> client = Class.forName("com.kpgc.timerroot.ota.NovaThemeStoreClient");
+                Object downloaded = client.getMethod("downloadTheme", session.getClass(), theme.getClass(), File.class)
+                        .invoke(null, session, theme, packageFile);
+                String themeName = String.valueOf(theme.getClass().getField("name").get(theme));
+                try (java.io.InputStream input = new java.io.FileInputStream((File) downloaded)) {
+                    applyNovaThemePackage(input, themeName);
+                }
+                ui.post(() -> {
+                    if (dialog.isShowing()) dialog.dismiss();
+                    toast("主题已下载并应用");
+                });
+            } catch (Throwable t) {
+                Throwable cause = t.getCause() == null ? t : t.getCause();
+                String message = cause.getMessage() == null ? cause.toString() : cause.getMessage();
+                ui.post(() -> {
+                    toast("主题应用失败：" + message);
+                    addLog("Nova 主题下载/应用失败：" + message);
+                });
+            } finally {
+                packageFile.delete();
+            }
+        }, "TimerRoot-NovaThemeDownload").start();
+    }
+
+    private void applyNovaThemePackage(java.io.InputStream input) throws Exception {
+        applyNovaThemePackage(input, null);
+    }
+
+    private void applyNovaThemePackage(java.io.InputStream input, String displayName) throws Exception {
+        File themeDir = new File(getFilesDir(), "nova-theme");
+        Class<?> importer = Class.forName("com.kpgc.timerroot.ota.NovaThemePackageImporter");
+        Object imported = importer.getMethod("importPackage", java.io.InputStream.class, File.class)
+                .invoke(null, input, themeDir);
+        String packageTitle = String.valueOf(imported.getClass().getField("title").get(imported));
+        String title = displayName == null || displayName.trim().isEmpty() ? packageTitle : displayName;
+        int keyColor = imported.getClass().getField("keyColor").getInt(imported);
+        Object background = imported.getClass().getField("backgroundPath").get(imported);
+        Object cardBackground = imported.getClass().getField("cardBackgroundPath").get(imported);
+        String backgroundPath = background == null ? "" : String.valueOf(background);
+        String cardBackgroundPath = cardBackground == null ? "" : String.valueOf(cardBackground);
+        String themeSettingsJson = String.valueOf(imported.getClass().getField("settingsJson").get(imported));
+        org.json.JSONObject themeSettings = new org.json.JSONObject(themeSettingsJson);
+        android.content.SharedPreferences.Editor themePrefs = getSharedPreferences("timerroot", MODE_PRIVATE).edit()
+                .putString("nova_theme_name", title)
+                .putInt("nova_theme_key_color", keyColor)
+                .putString("nova_theme_background", backgroundPath)
+                .putString("nova_theme_card_background", cardBackgroundPath)
+                .putString("nova_theme_settings_json", themeSettingsJson);
+        // Save every package setting so the imported theme is an atomic, persistent selection.
+        String[] settingKeys = {"themeMode", "miuixMonet", "keyColor", "colorStyle", "colorSpec",
+                "cardBackgroundAlphaPercent", "customBackgroundBlurPercent", "customBackgroundScrimPercent",
+                "hasBackground", "hasCardBackground", "hideHomeCardStatusText", "hideHomeCardDecoration",
+                "homeLayout", "homeStatusAlignment", "homeStatusScale", "homePillScale",
+                "homeStatusWidthFraction", "homeCardImageStyle", "showHomeCardImageWithoutBackground", "uiMode",
+                "enableFloatingBottomBar", "enableFloatingBottomBarBlur", "enableNavigationBadge",
+                "enablePredictiveBack", "enableSwipeDismiss", "enableBlur", "enableProgressiveBlur",
+                "pagerInterceptionMode", "pageScale", "moduleDescriptionMaxLines", "customHomeTitle",
+                "customTexts", "bottomBarIcons", "appearance", "dynamic", "adaptive", "light", "dark"};
+        for (String settingKey : settingKeys) {
+            if (themeSettings.has(settingKey) && !themeSettings.isNull(settingKey)) {
+                themePrefs.putString("nova_theme_setting_" + settingKey,
+                        String.valueOf(themeSettings.get(settingKey)));
+            }
+        }
+        themePrefs.apply();
+        ui.post(() -> {
+            addLog("Nova 主题已应用：" + title
+                    + (backgroundPath.isEmpty() ? "（未含背景图）" : "")
+                    + (cardBackgroundPath.isEmpty() ? "" : "；卡片背景已导入")
+                    + "；主题模式、配色、文字、外观开关与交互配置已保存");
+            recreate();
+        });
+    }
+
     /**
      * 读上一次运行的原生日志。走 App 私有外部目录，不需要 Shizuku、不需要权限，
      * 所以重启后第一件事就能看上一轮到底死在哪一行。
@@ -2864,6 +4125,8 @@ public class MainActivity extends Activity {
             }
             addLog("===== 上次运行（" + f.length() + " 字节）=====");
             addLog(new String(b, 0, n, "UTF-8").trim());
+            showTab(3);
+            toast("上次日志已输出到日志页");
         } catch (Throwable t) {
             addLog("读取上次日志失败：" + t);
         }
@@ -3141,7 +4404,7 @@ public class MainActivity extends Activity {
         prepareWirelessAdbFastPath();
         adbSkipSettingsJump = false;
         armWirelessToggleReturn();
-        if (adbSkipSettingsJump && !(firstSetupPending && !firstSetupPaired)) {
+        if (adbSkipSettingsJump) {
             /* 无线调试本来就开着、且已经授权过：已自动连接并回主界面，
              * 这时再跳设置页等于把用户又拽回去，直接取消这一跳。 */
             adbSkipSettingsJump = false;
@@ -3809,14 +5072,19 @@ public class MainActivity extends Activity {
             rootProgressBar.setProgress(100);
             rootProgressBar.setProgressTintList(
                     android.content.res.ColorStateList.valueOf(colorGreen));
+            boolean restoredPreviousTiming = lastRootOperationElapsedMs <= 0
+                    && !rootOperationRunning && opMs > 0;
             rootProgressElapsed.setText(opMs > 0
-                    ? "耗时：" + String.format(Locale.US, "%.2f s", opMs / 1000.0)
+                    ? (restoredPreviousTiming ? "上次 Root 耗时：" : "本次 Root 耗时：")
+                    + String.format(Locale.US, "%.2f s", opMs / 1000.0)
                     + " · 本次开机有效"
                     : "本次开机有效 · 重启后失效");
             ui.removeCallbacks(rootProgressDismiss);
-            addLog("[root] 临时 Root 成功界面已加载 · 耗时：" + (opMs > 0
-                    ? String.format(Locale.US, "%.2f s", opMs / 1000.0) : "-")
-                    + " · 仅本次开机有效");
+            addLog("[root][timing] success_ui source="
+                    + (restoredPreviousTiming ? "persisted_previous_operation" : "current_operation")
+                    + " displayed_elapsed_s=" + (opMs > 0
+                    ? String.format(Locale.US, "%.2f", opMs / 1000.0) : "unknown")
+                    + " current_operation_running=" + rootOperationRunning);
         };
         if (Looper.myLooper() == Looper.getMainLooper()) {
             show.run();
@@ -4168,12 +5436,24 @@ public class MainActivity extends Activity {
         messageParams.leftMargin = dp(16);
         content.addView(message, messageParams);
 
+        TextView dialogTitle = new TextView(this);
+        dialogTitle.setText("正在设置 Root 管理器");
+        dialogTitle.setTextColor(colorTextPrimary);
+        dialogTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        dialogTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        dialogTitle.setPadding(dp(24), dp(18), dp(24), dp(8));
         managerApplyDialog = new AlertDialog.Builder(this)
-                .setTitle("正在设置 Root 管理器")
+                .setCustomTitle(dialogTitle)
                 .setView(content)
                 .setCancelable(false)
                 .create();
         managerApplyDialog.show();
+        if (managerApplyDialog.getWindow() != null) {
+            GradientDrawable surface = new GradientDrawable();
+            surface.setColor(themeToken("card", generatedThemeSurface(true)));
+            surface.setCornerRadius(dp(22));
+            managerApplyDialog.getWindow().setBackgroundDrawable(surface);
+        }
     }
 
     private void dismissManagerApplyProgress() {
@@ -4280,9 +5560,9 @@ public class MainActivity extends Activity {
                     adbPrepared = okResult;
                     setPrewarm(okResult ? "done" : "failed",
                             okResult
-                                    ? "启动预准备完成 · 用时 "
-                                    + String.format(Locale.US, "%.2f 秒", prepMs / 1000.0)
-                                    + " · 点一键 root 直接复用"
+                                    ? "启动准备完成 · 启动时间："
+                                    + LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss", Locale.SIMPLIFIED_CHINESE))
+                                    + " · 请点击一键提权Root"
                                     : "启动预准备失败（"
                                     + String.format(Locale.US, "%.2f 秒", prepMs / 1000.0)
                                     + "）：" + first);
@@ -4488,13 +5768,15 @@ public class MainActivity extends Activity {
         rootProgressStartedAt = SystemClock.elapsedRealtime();
         rootProgressStageStartedAt = rootProgressStartedAt;
         rootProgressStageName = stage;
-        rootProgressPercent = 2;
-        rootProgressIndeterminate = false;
+        // No measured fraction exists for the long-running native step.
+        // Keep the bar indeterminate until the operation reaches a verified terminal result.
+        rootProgressPercent = 0;
+        rootProgressIndeterminate = true;
         rootProgressLines.clear();
         rootProgressStage.setText(stage);
-        rootProgressBar.setIndeterminate(false);
+        rootProgressBar.setIndeterminate(true);
         rootProgressBar.setProgress(rootProgressPercent);
-        rootProgressPercentText.setText("2%");
+        rootProgressPercentText.setText("…");
         rootProgressElapsed.setText("\u8dd1\u7740\u5462…");
         rootProgressLog.setText("");
         rootProgressCard.setVisibility(View.VISIBLE);
@@ -4513,6 +5795,7 @@ public class MainActivity extends Activity {
         applyDetails();
     }
 
+    @AnyThread
     private void setRootProgress(String stage, int percent, boolean indeterminate) {
         Runnable update = () -> {
             if (rootProgressCard == null || rootProgressCard.getVisibility() != View.VISIBLE) {
@@ -4537,17 +5820,14 @@ public class MainActivity extends Activity {
                 rootProgressBar.setProgress(rootProgressPercent);
             }
             if (rootProgressPercentText != null) {
-                rootProgressPercentText.setText(rootProgressPercent + "%");
+                rootProgressPercentText.setText(indeterminate ? "…" : rootProgressPercent + "%");
             }
             refreshRootProgressElapsed();
         };
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            update.run();
-        } else {
-            ui.post(update);
-        }
+        ui.post(update);
     }
 
+    @AnyThread
     private void rootProgressLog(String text) {
         if (text == null || text.trim().isEmpty()) {
             return;
@@ -4565,57 +5845,51 @@ public class MainActivity extends Activity {
                 if (line.isEmpty()) {
                     continue;
                 }
-                if (line.length() > 220) {
-                    line = line.substring(0, 217) + "...";
+                if (line.length() > 800) {
+                    line = line.substring(0, 797) + "...";
                 }
                 rootProgressLines.add(marker + line);
-                while (rootProgressLines.size() > 60) {
+                while (rootProgressLines.size() > 250) {
                     rootProgressLines.remove(0);
                 }
             }
             rootProgressLog.setText(String.join("\n", rootProgressLines));
             updateRootProgressFromLog(text);
         };
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            update.run();
-        } else {
-            ui.post(update);
-        }
+        ui.post(update);
     }
 
-    /**
-     * 从日志推阶段和百分比。
-     *
-     * 权重按实测耗时：放文件几乎瞬间，真正吃时间的是漏洞本身（约 18 s），
-     * 所以前几步只给到 30%，漏洞阶段占 30–90%，后面收尾很快。
-     */
+    /** Update the label from observed events; elapsed time is not a completion percentage. */
     private void updateRootProgressFromLog(String text) {
         String lower = text.toLowerCase(Locale.ROOT);
-        if (lower.contains("准备内核执行漏洞") || lower.contains("部署 timer")) {
-            setRootProgress("放 timer 和配置", 8, false);
-        } else if (lower.contains("已就位") || lower.contains("reuse=1")) {
-            setRootProgress("配置就位", 15, false);
-        } else if (lower.contains("准备 kernelsu 管理器")) {
-            setRootProgress("认一下 KernelSU 管理器", 20, false);
-        } else if (lower.contains("清理后台") || lower.contains("后台清理已派发")) {
-            setRootProgress("清一下后台", 25, false);
-        } else if (lower.contains("已启动")) {
-            setRootProgress("漏洞在跑", 30, false);
-        } else if (lower.contains("plant1 target=")) {
-            // 每命中一次 plant 推进一档，四步 plant 大约对应 35→85
-            setRootProgress("拿内核页，第 " + Math.min(4, rootProgressPercent / 12) + " 轮", 35, false);
-        } else if (lower.contains("free_seen")) {
-            setRootProgress("等页释放", 45, false);
-        } else if (lower.contains("fake cred armed") || lower.contains("cred writes landed")) {
-            setRootProgress("伪造 cred 写好了", 65, false);
-        } else if (lower.contains("woke uid=")) {
-            setRootProgress("唤醒 root 子进程", 75, false);
-        } else if (lower.contains("late-load") || lower.contains("ksud")) {
-            setRootProgress("装 KernelSU 模块", 82, false);
+        String stage = null;
+        if (lower.contains("准备未完成") || lower.contains("安装失败")) {
+            stage = "准备失败 · 正在收集结果";
+        } else if (lower.contains("部署 timer") || lower.contains("安装 timer")) {
+            stage = "准备运行环境 · " + formatDurationSeconds(
+                    Math.max(0, SystemClock.elapsedRealtime() - rootProgressStartedAt));
+        } else if (lower.contains("reuse=1") || lower.contains("已就位")
+                || lower.contains("复用已准备")) {
+            stage = "运行环境已就绪 · 等待执行事件";
+        } else if (lower.contains("验证 su") || lower.contains("su 验证")
+                || lower.contains("path_su")) {
+            stage = "验证授权状态 · 等待实测结果";
         } else if (lower.contains("ksu_loaded")) {
-            setRootProgress("模块已加载", 90, false);
-        } else if (lower.contains("su") && (lower.contains("验证") || lower.contains("path_su"))) {
-            setRootProgress("验证 su", 96, false);
+            stage = "管理器加载事件已收到 · 正在核验";
+        } else if (lower.contains("late-load") || lower.contains("ksud")) {
+            stage = "管理器加载阶段 · 等待实际返回";
+        } else if (lower.contains("failed") || lower.contains("失败")
+                || lower.contains("error") || lower.contains("errno=")) {
+            stage = "收到错误事件 · 正在整理诊断日志";
+        } else if (lower.contains("[run] start") || lower.contains("已启动")) {
+            stage = "执行中 · 等待下一条实际事件";
+        } else if (!text.trim().isEmpty()) {
+            stage = "收到运行日志 · 等待下一条实际事件";
+        }
+        if (stage != null) {
+            // The bar remains indeterminate: event arrival and elapsed time do not
+            // reveal how much work is left.
+            setRootProgress(stage, 0, true);
         }
     }
 
@@ -4632,7 +5906,7 @@ public class MainActivity extends Activity {
         long elapsedMs = Math.max(0, SystemClock.elapsedRealtime() - rootProgressStartedAt);
         String elapsed = formatDurationSeconds(elapsedMs);
         String state = rootOperationRunning ? (rootProgressIndeterminate
-                ? "\u5728\u8dd1 \u00b7 " + rootProgressPercent + "%" : "+\u4e00\u70b9 \u00b7 " + rootProgressPercent + "%")
+                ? "\u6267\u884c\u4e2d \u00b7 \u8fdb\u5ea6\u672a\u77e5" : rootProgressPercent + "%")
                 : "\u603b\u7528\u65f6";
         rootProgressElapsed.setText(state + " \u00b7 " + elapsed);
     }
@@ -4643,6 +5917,7 @@ public class MainActivity extends Activity {
      * 成功和失败都收，区别只在停留时间（成功 1.5 s，失败 4 s 留给人看原因），
      * 不再像以前那样一直占着页面。
      */
+    @AnyThread
     private void finishRootOperation(boolean success) {
         Runnable finish = () -> {
             long elapsedMs = Math.max(0, SystemClock.elapsedRealtime() - rootProgressStartedAt);
@@ -4661,7 +5936,7 @@ public class MainActivity extends Activity {
                 rootProgressStage.setText(success ? "\u7ed3\u675f" : "\u6ca1\u6210");
             }
             if (rootProgressPercentText != null) {
-                rootProgressPercentText.setText(success ? "100%" : rootProgressPercent + "%");
+                rootProgressPercentText.setText(success ? "100%" : "\u5931\u8d25");
             }
             if (rootProgressBar != null) {
                 int end = success ? 100 : rootProgressPercent;
@@ -4688,14 +5963,11 @@ public class MainActivity extends Activity {
                 ui.postDelayed(rootProgressDismiss, 4000);
             }
         };
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            finish.run();
-        } else {
-            ui.post(finish);
-        }
+        ui.post(finish);
     }
 
     /** 收尾用：默认按失败走（停留久一点）。 */
+    @AnyThread
     private void finishRootOperation() {
         finishRootOperation(false);
     }
@@ -4748,7 +6020,7 @@ public class MainActivity extends Activity {
             return;
         }
         beginRootOperation("部署 timer、配置并启动 root Shell");
-        setRootProgress("Shizuku 用户服务准备提权环境", 10, true);
+        setRootProgress("Shizuku 用户服务准备运行环境", 0, true);
         new Thread(() -> {
             try {
                 if (shizukuPrepared) {
@@ -4767,7 +6039,7 @@ public class MainActivity extends Activity {
                     }
                     shizukuPrepared = true;
                 }
-                setRootProgress("运行 timer 并等待 uid=0", 35, false);
+                setRootProgress("运行中 · 等待实际结果", 0, true);
                 String out = service.openRoot();
                 rootOpen = out.startsWith("已获得 root");
                 rootProgressLog(out);
@@ -4901,7 +6173,7 @@ public class MainActivity extends Activity {
         }
         oneTapStartedAt = System.currentTimeMillis();
         beginRootOperation("准备提权环境");
-        setRootProgress("准备内核执行漏洞：部署 timer 与匹配配置", 8, false);
+        setRootProgress("准备运行环境 · 等待准备结果", 0, true);
         if (adbMode()) {
             runAdbOneTap();
             return;
@@ -4922,7 +6194,7 @@ public class MainActivity extends Activity {
                     }
                     shizukuPrepared = true;
                 }
-                setRootProgress("启动 fake cred 内核提权", 32, true);
+                setRootProgress("执行中 · 等待实际事件", 0, true);
                 String first = service.runDetached("fake");
                 rootProgressLog(first);
                 // runDetached 只带回启动后的日志尾部；后续轮询也只取尾部，
@@ -4956,7 +6228,8 @@ public class MainActivity extends Activity {
                 }
                 if (!loaded) {
                     // park 之后进程会一直挂着，先把 UI 日志 + 原生日志一起导出
-                    rootProgressLog(service.exportLog(uiLogText()));
+                    String appLog = persistentLogText();
+                    rootProgressLog(appendAppLogToExport(service.exportLog(""), appLog));
                 }
                 if (loaded) {
                     rootProgressLog("内核结果已确认，执行快速 su 验证");
@@ -4971,7 +6244,7 @@ public class MainActivity extends Activity {
                     rootProgressLog(logDelta(seen, rest).trim());
                     seen = rest;
                 }
-                setRootProgress("验证 root 与 KernelSU 状态", 92, false);
+                setRootProgress("验证状态 · 等待实际结果", 0, true);
                 final String suOut = loaded ? service.suQuickCheck() : "";
                 if (loaded) {
                     rootProgressLog("—— 验证 su ——\n" + suOut.trim());
@@ -5018,7 +6291,7 @@ public class MainActivity extends Activity {
                 adbAutoPrepared = true;
             }
             boolean loaded = log.contains("KSU_LOADED");
-            setRootProgress("验证 root 与 KernelSU 状态", 92, false);
+            setRootProgress("验证状态 · 等待实际结果", 0, true);
             /*
              * 看到 KSU_LOADED 就直接判 root 成功，不再同步等 su 验证。
              * su 验证挪到后台，只用于刷新详情，不阻塞收尾。
@@ -5046,8 +6319,10 @@ public class MainActivity extends Activity {
              */
             final String failure = (!loaded && log.contains("EUID_FAIL"))
                     ? "fake cred 未生效（子进程没到 uid 0）"
+                    : log.contains("KSU_MISSING") && log.contains("[ksu] ksud missing")
+                    ? "找不到可执行 ksud；请检查 Root 管理器库文件"
                     : log.contains("KSU_MISSING")
-                    ? "ksud/module missing"
+                    ? "KernelSU 模块未加载；ksud 已启动但 late-load 失败，请查看 KMI 与返回码日志"
                     : (!loaded && log.contains("parking without reap"))
                     ? "exploit parked before loading ksud"
                     : "ADB KernelSU flow did not complete";
@@ -5063,26 +6338,24 @@ public class MainActivity extends Activity {
                     finishRootOperation(false);
                     statusTitle.setText(R.string.status_failed);
                     statusTitle.setTextColor(colorRed);
-                    statusSubtitle.setText(failure + "\u8bf7\u91cd\u542f\u4e00\u4e0b\u518d\u8bd5");
+                    statusSubtitle.setText(failure + "；详细输出见日志页");
                     toast("\u6ca1\u6210\uff1a" + failure);
                 }
             });
         }).start();
     }
 
-    /** 成功之后问一句：去管理器还是就放着。 */
+    /** KernelSU 验证成功后自动打开管理器，便于立即给应用授权。 */
     private void showKsuReady() {
-        new AlertDialog.Builder(this)
-                .setTitle("root 成功")
-                .setMessage("su 现在是 u:r:ksu:s0，用时 "
-                        + String.format(Locale.US, "%d.%01d 秒",
-                        lastRootOperationElapsedMs / 1000,
-                        (lastRootOperationElapsedMs % 1000) / 100)
-                        + "。\n\n打开管理器给应用授权，模块和超级用户都在那里。"
-                        + "这次开机有效，重启就没了。")
-                .setPositiveButton("打开管理器", (d, w) -> openManager())
-                .setNegativeButton("知道了", null)
-                .show();
+        long elapsedMs = lastRootOperationElapsedMs;
+        if (elapsedMs <= 0 && rootProgressStartedAt > 0) {
+            elapsedMs = Math.max(0, SystemClock.elapsedRealtime() - rootProgressStartedAt);
+        }
+        addLog("[root] KernelSU 验证成功，用时 "
+                + String.format(Locale.US, "%.2f 秒", elapsedMs / 1000.0)
+                + "；自动打开管理器");
+        // Let the success card finish updating before switching the foreground activity.
+        ui.postDelayed(this::openManager, 250);
     }
 
     private void openManager() {
@@ -5403,10 +6676,12 @@ public class MainActivity extends Activity {
     }
 
     /** 当前 UI 上的全部日志（导出和复制都用它）。 */
+    @AnyThread
     private String uiLogText() {
-        String text = logText == null ? "" : logText.getText().toString();
-        // Binder 事务上限 1 MB，留一半余量
-        return text.length() > 512 * 1024 ? text.substring(text.length() - 512 * 1024) : text;
+        // root worker also exports the visible log; never read a TextView off-main.
+        synchronized (uiLogLock) {
+            return uiLogSnapshot.toString();
+        }
     }
 
     /** 从两次日志尾部读取结果中只取新增部分，避免重复刷屏和 Binder 传输。 */
@@ -5434,12 +6709,15 @@ public class MainActivity extends Activity {
             toast("先连上 Shizuku 再说");
             return;
         }
-        final String text = uiLogText();
         new Thread(() -> {
             try {
-                String r = adbMode() ? AdbFlow.exportLog(this) : service.exportLog(text);
+                String text = persistentLogText();
+                boolean adb = adbMode();
+                String r = adb ? AdbFlow.exportLog(this, text) : service.exportLog("");
+                if (!adb) r = appendAppLogToExport(r, text);
                 addLog(r);
-                ui.post(() -> toast(r));
+                String result = r;
+                ui.post(() -> toast(result));
             } catch (Throwable t) {
                 addLog("导出失败：" + t);
             }
@@ -5447,14 +6725,171 @@ public class MainActivity extends Activity {
     }
 
     private void copyLog() {
+        // Assemble from the persisted files so a new UI session also copies the
+        // previous session and the native last-run log.  The old implementation
+        // copied only uiLogSnapshot, which starts empty after archivePreviousLogSession().
+        new Thread(() -> {
+            try {
+                final String text = copyableLogText();
+                ui.post(() -> {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm == null) {
+                            addLog("copy failed: clipboard unavailable");
+                            return;
+                        }
+                        cm.setPrimaryClip(ClipData.newPlainText("TimerRoot", text));
+                        addLog("log copied (含旧会话、当前会话和上次原生日志)");
+                    } catch (Throwable t) {
+                        addLog("copy failed: " + t);
+                    }
+                });
+            } catch (Throwable t) {
+                addLog("copy failed: " + t);
+            }
+        }, "TimerRoot-CopyLog").start();
+    }
+
+    private void appendPersistentLog(String text) {
+        File log = new File(getFilesDir(), "timerroot-app.log");
+        File previous = new File(getFilesDir(), "timerroot-app.log.1");
+        byte[] data = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         try {
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText("TimerRoot", uiLogText()));
-                addLog("log copied");
+            if (log.isFile() && log.length() + data.length > MAX_APP_LOG_FILE_BYTES) {
+                if (previous.exists() && !previous.delete()) {
+                    Log.w(TAG, "[log] old app log archive could not be removed");
+                }
+                if (!log.renameTo(previous)) {
+                    Log.w(TAG, "[log] app log rotation failed; keeping current file");
+                }
+            }
+            try (FileOutputStream out = new FileOutputStream(log, true)) {
+                out.write(data);
+                out.flush();
             }
         } catch (Throwable t) {
-            addLog("copy failed: " + t);
+            Log.e(TAG, "[log] persistent app log write failed", t);
+        }
+    }
+
+    /** 启动新进程前将上一会话日志快照独立保留；当前会话随后从空日志开始记录。 */
+    private void archivePreviousLogSession() {
+        if (sessionLogInitialized) return;
+        sessionLogInitialized = true;
+        File current = new File(getFilesDir(), "timerroot-app.log");
+        File rotated = new File(getFilesDir(), "timerroot-app.log.1");
+        File last = new File(getFilesDir(), "timerroot-last-session.log");
+        if ((!current.isFile() || current.length() == 0)
+                && (!rotated.isFile() || rotated.length() == 0)) return;
+        File temp = new File(getFilesDir(), "timerroot-last-session.log.tmp");
+        try (FileOutputStream out = new FileOutputStream(temp, false)) {
+            copyLogFile(rotated, out);
+            copyLogFile(current, out);
+            out.flush();
+            java.nio.file.Files.move(temp.toPath(), last.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            if (current.isFile() && !current.delete()) {
+                Log.w(TAG, "[log] previous session archived but current log could not be reset");
+            }
+            if (rotated.isFile() && !rotated.delete()) {
+                Log.w(TAG, "[log] previous session archived but rotated log could not be reset");
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "[log] previous session archive failed", t);
+            if (temp.exists()) temp.delete();
+        }
+    }
+
+    private static void copyLogFile(File file, FileOutputStream out) throws java.io.IOException {
+        if (!file.isFile() || file.length() == 0) return;
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+            byte[] buffer = new byte[65536];
+            int count;
+            while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+        }
+    }
+
+    private String persistentLogText() {
+        try {
+            logcatWriter.submit(() -> {}).get(5, TimeUnit.SECONDS);
+        } catch (Throwable t) {
+            Log.w(TAG, "[log] app log flush wait failed", t);
+        }
+        StringBuilder text = new StringBuilder();
+        appendFileSection(text, "===== TimerRoot previous app session =====\n",
+                new File(getFilesDir(), "timerroot-last-session.log"),
+                (int) MAX_APP_LOG_FILE_BYTES);
+        appendFileTail(text, new File(getFilesDir(), "timerroot-app.log.1"),
+                (int) MAX_APP_LOG_FILE_BYTES);
+        appendFileTail(text, new File(getFilesDir(), "timerroot-app.log"),
+                (int) MAX_APP_LOG_FILE_BYTES);
+        return text.toString();
+    }
+
+    private String copyableLogText() {
+        StringBuilder text = new StringBuilder(persistentLogText());
+        File nativeLog = new File(getExternalFilesDir(null), "last-run.log");
+        appendFileSection(text, "\n===== native last-run.log =====\n", nativeLog,
+                256 * 1024);
+        if (text.length() == 0) {
+            text.append(uiLogText());
+        }
+        return text.toString();
+    }
+
+    private static void appendFileSection(StringBuilder output, String header,
+                                          File file, int maxBytes) {
+        if (!file.isFile() || file.length() == 0) return;
+        output.append(header);
+        appendFileTail(output, file, maxBytes);
+        if (output.length() > 0 && output.charAt(output.length() - 1) != '\n') {
+            output.append('\n');
+        }
+    }
+
+    private static String appendAppLogToExport(String result, String appLog) {
+        final String prefix = "日志已导出：";
+        if (result == null || !result.startsWith(prefix)) return result;
+        int end = result.indexOf('（', prefix.length());
+        String path = result.substring(prefix.length(), end >= 0 ? end : result.length()).trim();
+        try (FileOutputStream out = new FileOutputStream(new File(path), true)) {
+            out.write("\n===== TimerRoot App/ADB log =====\n"
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.write(appLog.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            if (!appLog.endsWith("\n")) out.write('\n');
+            out.flush();
+            File file = new File(path);
+            return "日志已导出：" + path + "（" + file.length()
+                    + " 字节，含 App/ADB 与原生日志）";
+        } catch (Throwable t) {
+            return result + "；App 操作日志追加失败：" + t;
+        }
+    }
+
+    private static void appendFileTail(StringBuilder output, File file, int maxBytes) {
+        if (!file.isFile() || file.length() == 0) return;
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+            long length = file.length();
+            long count = Math.min(length, maxBytes);
+            long skipped = 0;
+            long toSkip = length - count;
+            while (skipped < toSkip) {
+                long n = in.skip(toSkip - skipped);
+                if (n <= 0) break;
+                skipped += n;
+            }
+            byte[] buf = new byte[65536];
+            long remaining = count;
+            while (remaining > 0) {
+                int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+                if (n <= 0) break;
+                output.append(new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8));
+                remaining -= n;
+            }
+        } catch (Throwable t) {
+            output.append("[log] read failed path=").append(file.getAbsolutePath())
+                    .append(" error=").append(t).append('\n');
         }
     }
 
@@ -5482,6 +6917,7 @@ public class MainActivity extends Activity {
         }
         // 高频日志转到单线程队列，调用线程不再同步等待 logcat；队列保持事件顺序。
         logcatWriter.execute(() -> {
+            appendPersistentLog(formatted);
             for (String line : formatted.split("\\n")) {
                 if (!line.isEmpty()) {
                     Log.i(TAG, line);
@@ -5491,6 +6927,12 @@ public class MainActivity extends Activity {
         boolean scheduleFlush = false;
         synchronized (uiLogLock) {
             pendingUiLog.append(formatted);
+            uiLogSnapshot.append(formatted);
+            int overflow = uiLogSnapshot.length() - MAX_VISIBLE_LOG_CHARS;
+            if (overflow > 0) {
+                int newline = TextUtils.indexOf(uiLogSnapshot, '\n', overflow);
+                uiLogSnapshot.delete(0, newline >= 0 ? newline + 1 : overflow);
+            }
             if (!uiLogFlushQueued) {
                 uiLogFlushQueued = true;
                 scheduleFlush = true;
@@ -5511,6 +6953,7 @@ public class MainActivity extends Activity {
         if (logText == null || batch.isEmpty()) {
             return;
         }
+        if (showingPreviousLog) return;
         logText.append(batch);
         int overflow = logText.length() - MAX_VISIBLE_LOG_CHARS;
         if (overflow > 0) {
